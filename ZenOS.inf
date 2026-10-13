@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: 2026 Antonio Vázquez Blanco
+
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = ZenOS
+  FILE_GUID      = 5A3E9C74-2B18-4F6D-9E07-1C84A6B2D530
+  MODULE_TYPE    = UEFI_APPLICATION
+  VERSION_STRING = 0.0.1
+  ENTRY_POINT    = UefiMain
+
+[Sources]
+  ZenOS.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+
+[LibraryClasses]
+  UefiApplicationEntryPoint
+  UefiLib

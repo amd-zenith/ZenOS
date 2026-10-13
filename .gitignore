@@ -1,0 +1,11 @@
+# EDK2 / stuart build output
+*.efi
+/Build/
+/esp/
+/Conf/
+/Reports/
+*.log
+
+# Python
+__pycache__/
+venv/

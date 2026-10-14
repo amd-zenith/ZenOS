@@ -47,3 +47,18 @@ Sent by the device when a request cannot be handled.
 ### 3.2 PING (`type` = 0x0001)
 
 The response repeats the request: same `type`, same `data`.
+
+### 3.3 GETOSINFO (`type` = 0x0002)
+
+Request `data` is empty. The response `data` is a fixed binary structure
+(multi-byte fields little-endian). Offsets are within `data`, after the `type`:
+
+| Offset | Size | Field         | Description                      |
+| -----: | ---- | ------------- | -------------------------------- |
+|      0 | 1    | `zmp_version` | ZMP protocol version.            |
+|      1 | 1    | `ver_major`   | ZenOS version, major.            |
+|      2 | 1    | `ver_minor`   | ZenOS version, minor.            |
+|      3 | 1    | `ver_patch`   | ZenOS version, patch.            |
+|      4 | 2    | `build_year`  | Build year (e.g. 2026).          |
+|      6 | 1    | `build_month` | Build month (1-12).              |
+|      7 | 1    | `build_day`   | Build day (1-31).                |

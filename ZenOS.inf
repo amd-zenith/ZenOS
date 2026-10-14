@@ -17,6 +17,10 @@
   Src/Console/Banner.h
   Src/Console/Screen.c
   Src/Console/Screen.h
+  Src/Firmware/Firmware.c
+  Src/Firmware/Firmware.h
+  Src/Net/Net.c
+  Src/Net/Net.h
 
 [Packages]
   MdePkg/MdePkg.dec
@@ -24,5 +28,13 @@
 [LibraryClasses]
   UefiApplicationEntryPoint
   UefiBootServicesTableLib
+  UefiRuntimeServicesTableLib
   UefiLib
   PrintLib
+  BaseLib
+
+[Protocols]
+  gEfiIp4Config2ProtocolGuid
+
+[Guids]
+  gEfiGlobalVariableGuid

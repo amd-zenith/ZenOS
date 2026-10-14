@@ -8,6 +8,9 @@
 #include "Console/Console.h"
 #include "Firmware/Firmware.h"
 #include "Net/Net.h"
+#include "Server/Server.h"
+
+#define ZMP_TCP_PORT  23117
 
 //
 // The UEFI network stack is missing (the firmware "Network Stack" option is
@@ -69,25 +72,32 @@ UefiMain (
   Status = NetAcquireIpv4ViaDhcp (&Ip, 30000);
   if (EFI_ERROR (Status)) {
     ConsolePrint (L"FAIL (%r)\n", Status);
-  } else {
-    ConsolePrint (L"OK\n");
-    ConsolePrint (
-      L"  IP:   %u.%u.%u.%u\n",
-      Ip.Address.Addr[0],
-      Ip.Address.Addr[1],
-      Ip.Address.Addr[2],
-      Ip.Address.Addr[3]
-      );
-    ConsolePrint (
-      L"  Mask: %u.%u.%u.%u\n",
-      Ip.SubnetMask.Addr[0],
-      Ip.SubnetMask.Addr[1],
-      Ip.SubnetMask.Addr[2],
-      Ip.SubnetMask.Addr[3]
-      );
+    ConsolePressAnyKey ();
+    return Status;
   }
 
+  ConsolePrint (L"OK\n");
+  ConsolePrint (
+    L"  IP:   %u.%u.%u.%u\n",
+    Ip.Address.Addr[0],
+    Ip.Address.Addr[1],
+    Ip.Address.Addr[2],
+    Ip.Address.Addr[3]
+    );
+  ConsolePrint (
+    L"  Mask: %u.%u.%u.%u\n",
+    Ip.SubnetMask.Addr[0],
+    Ip.SubnetMask.Addr[1],
+    Ip.SubnetMask.Addr[2],
+    Ip.SubnetMask.Addr[3]
+    );
+
+  ConsolePrint (L"Starting ZMP server on TCP port %u...\n", ZMP_TCP_PORT);
+  Status = ServerRun (ZMP_TCP_PORT);
+
+  // ServerRun only returns on a fatal error.
+  ConsolePrint (L"Server stopped: %r\n", Status);
   ConsolePressAnyKey ();
 
-  return EFI_SUCCESS;
+  return Status;
 }

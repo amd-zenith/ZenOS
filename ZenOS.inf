@@ -22,6 +22,8 @@
   Src/Net/Net.c
   Src/Net/Net.h
   Src/Net/Dhcp.c
+  Src/Server/Server.c
+  Src/Server/Server.h
 
 [Packages]
   MdePkg/MdePkg.dec
@@ -38,6 +40,8 @@
 
 [Protocols]
   gEfiIp4Config2ProtocolGuid
+  gEfiTcp4ProtocolGuid
+  gEfiTcp4ServiceBindingProtocolGuid
 
 [Guids]
   gEfiGlobalVariableGuid

@@ -1,0 +1,224 @@
+/**
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-FileCopyrightText: 2026 Antonio Vázquez Blanco
+ */
+
+#include <Uefi.h>
+#include <Library/BaseLib.h>
+#include <Library/BaseMemoryLib.h>
+#include <Library/CpuExceptionHandlerLib.h>
+#include <Protocol/Cpu.h>
+
+#include "Fault.h"
+
+STATIC BASE_LIBRARY_JUMP_BUFFER  mJump;
+STATIC FAULT_INFO                mFault;
+STATIC BOOLEAN                   mArmed = FALSE;
+
+//
+// Only CPU exceptions live in IDT vectors 0-31. Everything at 32+ is an external
+// interrupt (timer, NIC, ...) owned by the firmware; we snapshot those gates and
+// put them back after InitializeCpuExceptionHandlers (which otherwise rewrites
+// the whole IDT and would kill timer-driven services such as the network stack).
+//
+#define FAULT_FIRST_EXTERNAL_VECTOR  32
+STATIC IA32_IDT_GATE_DESCRIPTOR  mIdtBackup[256];
+
+//
+// Common recoverable CPU fault vectors. #DF (8) and #MC (18) are deliberately
+// excluded: they run on special stacks and are not safe to unwind from.
+//
+STATIC CONST EFI_EXCEPTION_TYPE  mVectors[] = {
+  0, 4, 5, 6, 7, 10, 11, 12, 13, 14, 16, 17, 19
+};
+
+STATIC
+VOID
+EFIAPI
+FaultHandler (
+  IN CONST EFI_EXCEPTION_TYPE  InterruptType,
+  IN EFI_SYSTEM_CONTEXT        SystemContext
+  )
+{
+  mFault.Vector    = (UINTN)InterruptType;
+  mFault.ErrorCode = SystemContext.SystemContextX64->ExceptionData;
+  mFault.Rip       = SystemContext.SystemContextX64->Rip;
+  mFault.Rsp       = SystemContext.SystemContextX64->Rsp;
+  mFault.Rflags    = SystemContext.SystemContextX64->Rflags;
+  mFault.Cr2       = SystemContext.SystemContextX64->Cr2;
+
+  if (mArmed) {
+    mArmed = FALSE;
+    //
+    // Unwind straight back to FaultProtect. Do NOT return into the exception
+    // dispatcher, and do NOT touch the console or any boot service from here:
+    // an exception fires at an arbitrary instruction with interrupts disabled,
+    // so those calls can deadlock.
+    //
+    LongJump (&mJump, 1); // does not return
+  }
+
+  //
+  // Fault with no armed recovery point (a bug in the control plane). There is
+  // nothing safe to do, so halt rather than silently continue.
+  //
+  CpuDeadLoop ();
+}
+
+EFI_STATUS
+FaultInit (
+  VOID
+  )
+{
+  EFI_STATUS                Status;
+  UINTN                     Index;
+  IA32_DESCRIPTOR           Idtr;
+  IA32_IDT_GATE_DESCRIPTOR  *Idt;
+  UINTN                     Count;
+
+  //
+  // Install our own exception stubs directly into the live IDT. We deliberately
+  // do NOT use EFI_CPU_ARCH_PROTOCOL.RegisterInterruptHandler: on the target
+  // DUT's OEM firmware that dispatch calls our handler but then treats the
+  // exception as fatal regardless (a returning or long-jumping handler never
+  // recovers -- confirmed on hardware). InitializeCpuExceptionHandlers wires
+  // EDK2's well-behaved stubs into the IDT, after which our handler is reached
+  // and a long jump out of it unwinds cleanly.
+  //
+  // Caveat: InitializeCpuExceptionHandlers rewrites EVERY IDT entry, not just
+  // the exception vectors (0-31). That would redirect the firmware's timer and
+  // device interrupts (32+) into our exception stubs and stall timer-driven
+  // services (DHCP/TCP). Since it patches the IDT in place, we snapshot the
+  // table first and restore the external-interrupt gates (32+) afterwards.
+  //
+  AsmReadIdtr (&Idtr);
+  Idt   = (IA32_IDT_GATE_DESCRIPTOR *)(UINTN)Idtr.Base;
+  Count = (Idtr.Limit + 1) / sizeof (IA32_IDT_GATE_DESCRIPTOR);
+  if (Count > ARRAY_SIZE (mIdtBackup)) {
+    Count = ARRAY_SIZE (mIdtBackup);
+  }
+
+  CopyMem (mIdtBackup, Idt, Count * sizeof (IA32_IDT_GATE_DESCRIPTOR));
+
+  Status = InitializeCpuExceptionHandlers (NULL);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+
+  if (Count > FAULT_FIRST_EXTERNAL_VECTOR) {
+    CopyMem (
+      &Idt[FAULT_FIRST_EXTERNAL_VECTOR],
+      &mIdtBackup[FAULT_FIRST_EXTERNAL_VECTOR],
+      (Count - FAULT_FIRST_EXTERNAL_VECTOR) * sizeof (IA32_IDT_GATE_DESCRIPTOR)
+      );
+  }
+
+  for (Index = 0; Index < ARRAY_SIZE (mVectors); Index++) {
+    Status = RegisterCpuInterruptHandler (mVectors[Index], FaultHandler);
+    if (EFI_ERROR (Status)) {
+      return Status;
+    }
+  }
+
+  return EFI_SUCCESS;
+}
+
+EFI_STATUS
+FaultProtect (
+  IN  FAULT_PROTECTED_FN  Func,
+  IN  VOID                *Context,
+  OUT FAULT_INFO          *Info
+  )
+{
+  BOOLEAN  IntState;
+
+  ZeroMem (&mFault, sizeof (mFault));
+  IntState = GetInterruptState ();
+
+  if (SetJump (&mJump) == 0) {
+    //
+    // Armed path: run the protected function.
+    //
+    mArmed = TRUE;
+    Func (Context);
+    mArmed = FALSE;
+    return EFI_SUCCESS;
+  }
+
+  //
+  // Recovery path: the handler long-jumped back after a fault. The exception
+  // gate cleared IF, so restore the caller's interrupt state.
+  //
+  if (IntState) {
+    EnableInterrupts ();
+  } else {
+    DisableInterrupts ();
+  }
+
+  if (Info != NULL) {
+    CopyMem (Info, &mFault, sizeof (mFault));
+  }
+
+  return EFI_DEVICE_ERROR;
+}
+
+//
+// Volatile so the compiler cannot fold the divide-by-zero below at build time.
+//
+STATIC volatile UINTN  mZero = 0;
+
+STATIC
+VOID
+FaultSelfTestTrigger (
+  IN VOID  *Context
+  )
+{
+  volatile UINTN  Val;
+
+  (VOID)Context;
+
+  //
+  // Trigger a fault that occurs on every target. An invalid RDMSR raises #GP on
+  // real AMD hardware, but some environments (e.g. QEMU) silently return 0 for
+  // unknown MSRs, so follow it with an integer divide-by-zero (#DE), which is
+  // reached only if the RDMSR did not fault and raises a fault everywhere.
+  //
+  (VOID)AsmReadMsr64 (0xFFFFFFFF); // #GP on real hardware
+  Val = 1 / mZero;                 // #DE if we got this far (e.g. under QEMU)
+  (VOID)Val;
+}
+
+EFI_STATUS
+FaultSelfTest (
+  OUT FAULT_INFO  *Info
+  )
+{
+  return FaultProtect (FaultSelfTestTrigger, NULL, Info);
+}
+
+CONST CHAR8 *
+FaultName (
+  IN UINTN  Vector
+  )
+{
+  switch (Vector) {
+    case 0:  return "#DE";
+    case 1:  return "#DB";
+    case 3:  return "#BP";
+    case 4:  return "#OF";
+    case 5:  return "#BR";
+    case 6:  return "#UD";
+    case 7:  return "#NM";
+    case 8:  return "#DF";
+    case 10: return "#TS";
+    case 11: return "#NP";
+    case 12: return "#SS";
+    case 13: return "#GP";
+    case 14: return "#PF";
+    case 16: return "#MF";
+    case 17: return "#AC";
+    case 18: return "#MC";
+    case 19: return "#XM";
+    default: return "#??";
+  }
+}

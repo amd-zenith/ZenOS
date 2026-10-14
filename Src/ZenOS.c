@@ -6,6 +6,7 @@
 #include <Uefi.h>
 
 #include "Console/Console.h"
+#include "Fault/Fault.h"
 #include "Firmware/Firmware.h"
 #include "Net/Net.h"
 #include "Server/Server.h"
@@ -57,10 +58,32 @@ UefiMain (
 {
   EFI_STATUS       Status;
   NET_IPV4_CONFIG  Ip;
+  FAULT_INFO       Fault;
 
   ConsoleInit ();
 
+  ConsolePrint (L"Disabling firmware watchdog... ");
   FirmwareDisableWatchdog ();
+  ConsolePrint (L"OK\n");
+
+  ConsolePrint (L"Initializing fault handler... ");
+  Status = FaultInit ();
+  if (!EFI_ERROR (Status)) {
+    ConsolePrint (L"OK\n");
+  } else {
+    ConsolePrint (L"FAIL (Error %r)\n", Status);
+    ConsolePrint (L"Running without fault sandbox! This may crash!\n");
+  }
+
+  if (!EFI_ERROR (Status)) {
+    ConsolePrint (L"Fault handler self-test... ");
+    if (FaultSelfTest (&Fault) == EFI_DEVICE_ERROR) {
+      ConsolePrint (L"OK (Caught %a at RIP 0x%lx)\n", FaultName (Fault.Vector), Fault.Rip);
+    } else {
+      ConsolePrint (L"FAIL\n");
+      ConsolePrint (L"Running without fault sandbox! This may crash!\n");
+    }
+  }
 
   ConsolePrint (L"Checking UEFI network availability... ");
   if (NetIsAvailable ()) {

@@ -80,7 +80,6 @@ TryReadAddress (
 }
 
 EFI_STATUS
-EFIAPI
 NetAcquireIpv4ViaDhcp (
   OUT NET_IPV4_CONFIG  *Config,
   IN  UINTN            TimeoutMs

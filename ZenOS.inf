@@ -10,11 +10,13 @@
   ENTRY_POINT    = UefiMain
 
 [Sources]
-  ZenOS.c
-  Banner.c
-  Banner.h
-  Screen.c
-  Screen.h
+  Src/ZenOS.c
+  Src/Console/Console.c
+  Src/Console/Console.h
+  Src/Console/Banner.c
+  Src/Console/Banner.h
+  Src/Console/Screen.c
+  Src/Console/Screen.h
 
 [Packages]
   MdePkg/MdePkg.dec
@@ -23,3 +25,4 @@
   UefiApplicationEntryPoint
   UefiBootServicesTableLib
   UefiLib
+  PrintLib

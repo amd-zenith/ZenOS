@@ -6,6 +6,18 @@
 
 Minimal UEFI application for AMD microcode research.
 
+
+## Description
+
+This is a minimal UEFI application (OS) that can be booted on an AMD machine and that allows a remote tool to connect and control a machine to experiment with microcode.
+
+The following documentation sections may help you understand the different components of this OS:
+
+|      Section       | Description                                                          |
+| :----------------: | -------------------------------------------------------------------- |
+| [ZMP](Doc/zmp.md) | ZenOS Message Protocol. Used to control ZenOS from a remote machine. |
+
+
 ## Build
 
 ZenOS builds with **EDK II**'s own build system.

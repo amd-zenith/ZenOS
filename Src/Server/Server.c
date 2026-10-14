@@ -14,6 +14,9 @@
 #include "Console/Console.h"
 
 #define SERVER_POLL_INTERVAL_US  1000
+#define ZMP_MAX_FRAME            4096
+
+STATIC UINT8  mFrameBuf[ZMP_MAX_FRAME];
 
 //
 // Completion events are only used so the TCP driver can signal us; we poll the
@@ -47,6 +50,144 @@ WaitToken (
   }
 
   return Token->Status;
+}
+
+//
+// Receive exactly Count bytes into Buffer (TCP may deliver partial reads).
+// Returns EFI_CONNECTION_FIN when the peer has closed.
+//
+STATIC
+EFI_STATUS
+TcpReceiveExact (
+  IN  EFI_TCP4_PROTOCOL  *Tcp,
+  OUT UINT8              *Buffer,
+  IN  UINTN              Count
+  )
+{
+  EFI_STATUS             Status;
+  EFI_TCP4_RECEIVE_DATA  RxData;
+  EFI_TCP4_IO_TOKEN      RxToken;
+
+  while (Count > 0) {
+    ZeroMem (&RxData, sizeof (RxData));
+    ZeroMem (&RxToken, sizeof (RxToken));
+    RxData.DataLength                      = (UINT32)Count;
+    RxData.FragmentCount                   = 1;
+    RxData.FragmentTable[0].FragmentLength  = (UINT32)Count;
+    RxData.FragmentTable[0].FragmentBuffer  = Buffer;
+    RxToken.Packet.RxData                  = &RxData;
+    RxToken.CompletionToken.Status         = EFI_NOT_READY;
+
+    Status = gBS->CreateEvent (EVT_NOTIFY_SIGNAL, TPL_CALLBACK, NullNotify, NULL, &RxToken.CompletionToken.Event);
+    if (EFI_ERROR (Status)) {
+      return Status;
+    }
+
+    Status = Tcp->Receive (Tcp, &RxToken);
+    if (!EFI_ERROR (Status)) {
+      Status = WaitToken (Tcp, &RxToken.CompletionToken);
+    }
+
+    gBS->CloseEvent (RxToken.CompletionToken.Event);
+    if (EFI_ERROR (Status)) {
+      return Status;
+    }
+
+    if (RxData.DataLength == 0) {
+      return EFI_CONNECTION_FIN;
+    }
+
+    Buffer += RxData.DataLength;
+    Count  -= RxData.DataLength;
+  }
+
+  return EFI_SUCCESS;
+}
+
+//
+// Transmit all Count bytes from Buffer as one pushed segment stream.
+//
+STATIC
+EFI_STATUS
+TcpTransmitAll (
+  IN EFI_TCP4_PROTOCOL  *Tcp,
+  IN UINT8              *Buffer,
+  IN UINTN              Count
+  )
+{
+  EFI_STATUS              Status;
+  EFI_TCP4_TRANSMIT_DATA  TxData;
+  EFI_TCP4_IO_TOKEN       TxToken;
+
+  ZeroMem (&TxData, sizeof (TxData));
+  ZeroMem (&TxToken, sizeof (TxToken));
+  TxData.Push                            = TRUE;
+  TxData.DataLength                      = (UINT32)Count;
+  TxData.FragmentCount                   = 1;
+  TxData.FragmentTable[0].FragmentLength  = (UINT32)Count;
+  TxData.FragmentTable[0].FragmentBuffer  = Buffer;
+  TxToken.Packet.TxData                  = &TxData;
+  TxToken.CompletionToken.Status         = EFI_NOT_READY;
+
+  Status = gBS->CreateEvent (EVT_NOTIFY_SIGNAL, TPL_CALLBACK, NullNotify, NULL, &TxToken.CompletionToken.Event);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+
+  Status = Tcp->Transmit (Tcp, &TxToken);
+  if (!EFI_ERROR (Status)) {
+    Status = WaitToken (Tcp, &TxToken.CompletionToken);
+  }
+
+  gBS->CloseEvent (TxToken.CompletionToken.Event);
+  return Status;
+}
+
+//
+// Serve one connection: read u32-length-prefixed frames and echo each back,
+// until the peer closes or an error occurs.
+//
+STATIC
+VOID
+ServeConnection (
+  IN EFI_TCP4_PROTOCOL  *Conn
+  )
+{
+  EFI_STATUS  Status;
+  UINT8       Header[2];
+  UINT16      Len;
+
+  for ( ; ;) {
+    Status = TcpReceiveExact (Conn, Header, sizeof (Header));
+    if (EFI_ERROR (Status)) {
+      break; // EFI_CONNECTION_FIN / reset / error
+    }
+
+    Len = (UINT16)(Header[0] | (Header[1] << 8));
+
+    if ((UINTN)Len > sizeof (mFrameBuf)) {
+      ConsolePrint (L"Frame too large (%u bytes); closing connection.\n", Len);
+      break;
+    }
+
+    if (Len > 0) {
+      Status = TcpReceiveExact (Conn, mFrameBuf, Len);
+      if (EFI_ERROR (Status)) {
+        break;
+      }
+    }
+
+    ConsolePrint (L"Frame received: %u bytes (echoing)\n", Len);
+
+    Status = TcpTransmitAll (Conn, Header, sizeof (Header));
+    if (!EFI_ERROR (Status) && (Len > 0)) {
+      Status = TcpTransmitAll (Conn, mFrameBuf, Len);
+    }
+
+    if (EFI_ERROR (Status)) {
+      break;
+    }
+  }
 }
 
 EFI_STATUS
@@ -194,6 +335,8 @@ ServerRun (
       } else {
         ConsolePrint (L"Client connected\n");
       }
+
+      ServeConnection (Conn);
 
       gBS->CloseProtocol (ListenToken.NewChildHandle, &gEfiTcp4ProtocolGuid, gImageHandle, NULL);
     }

@@ -13,9 +13,9 @@
 //
 
 /**
-  Run the ZMP TCP server: listen on Port and accept client connections. For now
-  each accepted connection is just logged and closed. Blocking; returns only on
-  a fatal listener error.
+  Run the ZMP TCP server: listen on Port, accept client connections, and echo
+  back each u32-length-prefixed frame received (until the peer closes). Blocking;
+  returns only on a fatal listener error.
 
   @param[in]  Port  TCP port to listen on.
 

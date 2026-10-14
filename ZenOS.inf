@@ -11,6 +11,8 @@
 
 [Sources]
   ZenOS.c
+  Banner.c
+  Banner.h
   Screen.c
   Screen.h
 

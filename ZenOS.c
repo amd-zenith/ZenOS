@@ -7,6 +7,7 @@
 #include <Library/UefiLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 
+#include "Banner.h"
 #include "Screen.h"
 
 EFI_STATUS
@@ -20,8 +21,7 @@ UefiMain (
   UINTN          Index;
 
   ScreenInit ();
-
-  Print (L"ZenOS\n");
+  PrintBanner ();
 
   Print (L"Press any key to continue...\n");
   gST->ConIn->Reset (gST->ConIn, FALSE);

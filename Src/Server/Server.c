@@ -210,8 +210,6 @@ ServeConnection (
       }
     }
 
-    ConsolePrint (L"Frame received: %u bytes\n", Len);
-
     Status = ZmpDispatch (mFrameBuf, Len, mRespBuf, sizeof (mRespBuf), &RespLen);
     if (EFI_ERROR (Status)) {
       ConsolePrint (L"Message dispatch failed: %r; closing connection.\n", Status);

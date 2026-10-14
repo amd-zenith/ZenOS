@@ -7,6 +7,7 @@
 #include <Library/BaseMemoryLib.h>
 
 #include "Zmp.h"
+#include "Console/Console.h"
 
 #define ZMP_MSG_TYPE_SIZE  2       // u16 little-endian message type
 
@@ -144,6 +145,7 @@ ZmpDispatch (
   UINT16  Type;
 
   if (InLen < ZMP_MSG_TYPE_SIZE) {
+    ConsolePrint (L"ZMP: bad request\n");
     return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_REQUEST);
   }
 
@@ -151,6 +153,7 @@ ZmpDispatch (
 
   switch (Type) {
     case ZMP_MSG_PING:
+      ConsolePrint (L"ZMP: PING\n");
       //
       // Echo: the response is the same message (type + data).
       //
@@ -163,9 +166,11 @@ ZmpDispatch (
       return EFI_SUCCESS;
 
     case ZMP_MSG_GETOSINFO:
+      ConsolePrint (L"ZMP: GETOSINFO\n");
       return BuildOsInfo (OutFrame, OutCapacity, OutLen);
 
     default:
+      ConsolePrint (L"ZMP: unknown command 0x%04x\n", (UINT32)Type);
       return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_UNKNOWN_TYPE);
   }
 }

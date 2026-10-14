@@ -60,6 +60,8 @@ UefiMain (
 
   ConsoleInit ();
 
+  FirmwareDisableWatchdog ();
+
   ConsolePrint (L"Checking UEFI network availability... ");
   if (NetIsAvailable ()) {
     ConsolePrint (L"OK\n");

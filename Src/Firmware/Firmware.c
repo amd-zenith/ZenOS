@@ -5,6 +5,7 @@
 
 #include <Uefi.h>
 #include <Library/BaseLib.h>
+#include <Library/UefiBootServicesTableLib.h>
 #include <Library/UefiRuntimeServicesTableLib.h>
 #include <Guid/GlobalVariable.h>
 
@@ -82,4 +83,13 @@ FirmwareHalt (
   )
 {
   CpuDeadLoop ();
+}
+
+VOID
+FirmwareDisableWatchdog (
+  VOID
+  )
+{
+  // A timeout of 0 disables the watchdog (UEFI spec, SetWatchdogTimer).
+  gBS->SetWatchdogTimer (0, 0, 0, NULL);
 }

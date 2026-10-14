@@ -43,4 +43,14 @@ FirmwareHalt (
   VOID
   );
 
+/**
+  Disable the UEFI boot-services watchdog timer. The firmware arms a ~5-minute
+  watchdog before launching a boot option; a long-running application (one that
+  does not return to the firmware) must disable it or it will reset the platform.
+**/
+VOID
+FirmwareDisableWatchdog (
+  VOID
+  );
+
 #endif // ZENOS_FIRMWARE_H_

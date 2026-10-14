@@ -32,8 +32,18 @@ Responses are messages too, framed the same way.
 |      0 | 2    | `type` | Message type, unsigned little-endian.   |
 |      2 | ...  | `data` | Message-specific payload.               |
 
-An unknown `type` closes the connection.
+A bad or unknown message returns an ERROR (§3.1).
 
-### 3.1 PING (`type` = 0x0000)
+### 3.1 ERROR (`type` = 0x0000)
+
+Sent by the device when a request cannot be handled.
+`data` is a u16 little-endian error code:
+
+| Code   | Meaning                                          |
+| ------ | ------------------------------------------------ |
+| 0x0001 | Unknown message type.                            |
+| 0x0002 | Bad request (frame too short to contain a type). |
+
+### 3.2 PING (`type` = 0x0001)
 
 The response repeats the request: same `type`, same `data`.

@@ -24,9 +24,11 @@
   @param[in]   OutCapacity  Size of OutFrame in bytes.
   @param[out]  OutLen       On success, the response length in bytes.
 
-  @retval EFI_SUCCESS            A response was produced in OutFrame / OutLen.
-  @retval EFI_INVALID_PARAMETER  The frame is too short to carry a message type.
-  @retval EFI_UNSUPPORTED        The message type is not recognized.
+  A bad or unknown request yields an ERROR response message (type 0x0000), not an
+  error status, so the connection can stay open.
+
+  @retval EFI_SUCCESS            A response was produced (a command reply or an
+                                 ERROR message) in OutFrame / OutLen.
   @retval EFI_BUFFER_TOO_SMALL   The response does not fit in OutFrame.
 **/
 EFI_STATUS

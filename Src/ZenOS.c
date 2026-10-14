@@ -34,6 +34,7 @@ HandleNetworkUnavailable (
     if (ConsoleConfirm (L"Press [Enter] to reboot into firmware setup now, or any other key to halt.")) {
       ConsolePrint (L"Rebooting into firmware setup...\n");
       RebootToFirmwareSetup ();
+      // Only reached if the reset request itself failed.
       ConsolePrint (L"ERROR: could not enter firmware setup automatically.\n");
     }
   } else {
@@ -51,6 +52,9 @@ UefiMain (
   IN EFI_SYSTEM_TABLE  *SystemTable
   )
 {
+  EFI_STATUS       Status;
+  NET_IPV4_CONFIG  Ip;
+
   ConsoleInit ();
 
   ConsolePrint (L"Checking UEFI network availability... ");
@@ -59,6 +63,28 @@ UefiMain (
   } else {
     ConsolePrint (L"FAIL\n");
     HandleNetworkUnavailable ();  // Does not return
+  }
+
+  ConsolePrint (L"Requesting DHCP lease... ");
+  Status = NetAcquireIpv4ViaDhcp (&Ip, 30000);
+  if (EFI_ERROR (Status)) {
+    ConsolePrint (L"FAIL (%r)\n", Status);
+  } else {
+    ConsolePrint (L"OK\n");
+    ConsolePrint (
+      L"  IP:   %u.%u.%u.%u\n",
+      Ip.Address.Addr[0],
+      Ip.Address.Addr[1],
+      Ip.Address.Addr[2],
+      Ip.Address.Addr[3]
+      );
+    ConsolePrint (
+      L"  Mask: %u.%u.%u.%u\n",
+      Ip.SubnetMask.Addr[0],
+      Ip.SubnetMask.Addr[1],
+      Ip.SubnetMask.Addr[2],
+      Ip.SubnetMask.Addr[3]
+      );
   }
 
   ConsolePressAnyKey ();

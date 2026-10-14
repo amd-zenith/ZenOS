@@ -21,6 +21,7 @@
   Src/Firmware/Firmware.h
   Src/Net/Net.c
   Src/Net/Net.h
+  Src/Net/Dhcp.c
 
 [Packages]
   MdePkg/MdePkg.dec
@@ -32,6 +33,8 @@
   UefiLib
   PrintLib
   BaseLib
+  BaseMemoryLib
+  MemoryAllocationLib
 
 [Protocols]
   gEfiIp4Config2ProtocolGuid

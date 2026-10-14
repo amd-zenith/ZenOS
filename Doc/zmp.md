@@ -21,3 +21,19 @@ The receiver reads 2 bytes to obtain the frame length, then reads exactly that m
 
 The device accepts frames up to 4096 bytes.
 A larger `frame_len` closes the connection.
+
+## 3. Message
+
+A frame carries a message: a type followed by message-specific data.
+Responses are messages too, framed the same way.
+
+| Offset | Size | Field  | Description                             |
+| -----: | ---- | ------ | --------------------------------------- |
+|      0 | 2    | `type` | Message type, unsigned little-endian.   |
+|      2 | ...  | `data` | Message-specific payload.               |
+
+An unknown `type` closes the connection.
+
+### 3.1 PING (`type` = 0x0000)
+
+The response repeats the request: same `type`, same `data`.

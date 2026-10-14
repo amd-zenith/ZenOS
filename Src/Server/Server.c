@@ -12,11 +12,13 @@
 
 #include "Server.h"
 #include "Console/Console.h"
+#include "Zmp/Zmp.h"
 
 #define SERVER_POLL_INTERVAL_US  1000
 #define ZMP_MAX_FRAME            4096
 
 STATIC UINT8  mFrameBuf[ZMP_MAX_FRAME];
+STATIC UINT8  mRespBuf[ZMP_MAX_FRAME];
 
 //
 // Completion events are only used so the TCP driver can signal us; we poll the
@@ -156,6 +158,8 @@ ServeConnection (
   EFI_STATUS  Status;
   UINT8       Header[2];
   UINT16      Len;
+  UINT8       RespHeader[2];
+  UINTN       RespLen;
 
   for ( ; ;) {
     Status = TcpReceiveExact (Conn, Header, sizeof (Header));
@@ -177,11 +181,23 @@ ServeConnection (
       }
     }
 
-    ConsolePrint (L"Frame received: %u bytes (echoing)\n", Len);
+    ConsolePrint (L"Frame received: %u bytes\n", Len);
 
-    Status = TcpTransmitAll (Conn, Header, sizeof (Header));
-    if (!EFI_ERROR (Status) && (Len > 0)) {
-      Status = TcpTransmitAll (Conn, mFrameBuf, Len);
+    Status = ZmpDispatch (mFrameBuf, Len, mRespBuf, sizeof (mRespBuf), &RespLen);
+    if (EFI_ERROR (Status)) {
+      ConsolePrint (L"Message dispatch failed: %r; closing connection.\n", Status);
+      break;
+    }
+
+    //
+    // Send the response frame: u16 LE length prefix + response message.
+    //
+    RespHeader[0] = (UINT8)(RespLen & 0xFF);
+    RespHeader[1] = (UINT8)((RespLen >> 8) & 0xFF);
+
+    Status = TcpTransmitAll (Conn, RespHeader, sizeof (RespHeader));
+    if (!EFI_ERROR (Status) && (RespLen > 0)) {
+      Status = TcpTransmitAll (Conn, mRespBuf, RespLen);
     }
 
     if (EFI_ERROR (Status)) {

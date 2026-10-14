@@ -17,6 +17,8 @@
   Src/Console/Banner.h
   Src/Console/Screen.c
   Src/Console/Screen.h
+  Src/Zmp/Zmp.c
+  Src/Zmp/Zmp.h
   Src/Firmware/Firmware.c
   Src/Firmware/Firmware.h
   Src/Net/Net.c

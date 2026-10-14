@@ -11,10 +11,13 @@
 
 [Sources]
   ZenOS.c
+  Screen.c
+  Screen.h
 
 [Packages]
   MdePkg/MdePkg.dec
 
 [LibraryClasses]
   UefiApplicationEntryPoint
+  UefiBootServicesTableLib
   UefiLib

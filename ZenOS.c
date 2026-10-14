@@ -5,10 +5,28 @@
 
 #include <Uefi.h>
 #include <Library/UefiLib.h>
+#include <Library/UefiBootServicesTableLib.h>
 
-EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTable)
+#include "Screen.h"
+
+EFI_STATUS
+EFIAPI
+UefiMain (
+  IN EFI_HANDLE        ImageHandle,
+  IN EFI_SYSTEM_TABLE  *SystemTable
+  )
 {
-  Print(L"ZenOS\n");
+  EFI_INPUT_KEY  Key;
+  UINTN          Index;
+
+  ScreenInit ();
+
+  Print (L"ZenOS\n");
+
+  Print (L"Press any key to continue...\n");
+  gST->ConIn->Reset (gST->ConIn, FALSE);
+  gBS->WaitForEvent (1, &gST->ConIn->WaitForKey, &Index);
+  gST->ConIn->ReadKeyStroke (gST->ConIn, &Key);
 
   return EFI_SUCCESS;
 }

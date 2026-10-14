@@ -4,6 +4,7 @@
  */
 
 #include <Uefi.h>
+#include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
 
 #include "Zmp.h"
@@ -14,9 +15,10 @@
 //
 // Message types.
 //
-#define ZMP_MSG_ERROR      0x0000  // device -> host: a request could not be handled
-#define ZMP_MSG_PING       0x0001  // echo: response repeats the request
-#define ZMP_MSG_GETOSINFO  0x0002  // host -> device: report ZenOS information
+#define ZMP_MSG_ERROR   0x0000     // device -> host: a request could not be handled
+#define ZMP_MSG_PING    0x0001     // echo: response repeats the request
+#define ZMP_MSG_OSINFO  0x0002     // host -> device: report ZenOS information
+#define ZMP_MSG_CPUID   0x0003     // host -> device: report CPU identity
 
 //
 // ERROR codes (the data of an ERROR message, u16 little-endian).
@@ -25,7 +27,7 @@
 #define ZMP_ERR_BAD_REQUEST   0x0002
 
 //
-// Version info reported by GETOSINFO.
+// Version info reported by OSINFO.
 //
 #define ZMP_VERSION      1   // ZMP protocol version
 #define ZENOS_VER_MAJOR  0   // keep in sync with ZenOS.inf VERSION_STRING
@@ -96,7 +98,7 @@ BuildError (
 }
 
 //
-// Build a GETOSINFO response: [type][zmp_version u8][major u8][minor u8]
+// Build an OSINFO response: [type][zmp_version u8][major u8][minor u8]
 // [patch u8][build_year u16 LE][build_month u8][build_day u8].
 //
 #define ZMP_OSINFO_DATA_SIZE  8
@@ -119,8 +121,8 @@ BuildOsInfo (
 
   GetBuildDate (&Year, &Month, &Day);
 
-  OutFrame[0] = (UINT8)(ZMP_MSG_GETOSINFO & 0xFF);
-  OutFrame[1] = (UINT8)(ZMP_MSG_GETOSINFO >> 8);
+  OutFrame[0] = (UINT8)(ZMP_MSG_OSINFO & 0xFF);
+  OutFrame[1] = (UINT8)(ZMP_MSG_OSINFO >> 8);
   OutFrame[2] = (UINT8)ZMP_VERSION;
   OutFrame[3] = (UINT8)ZENOS_VER_MAJOR;
   OutFrame[4] = (UINT8)ZENOS_VER_MINOR;
@@ -130,6 +132,80 @@ BuildOsInfo (
   OutFrame[8] = Month;
   OutFrame[9] = Day;
   *OutLen     = ZMP_MSG_TYPE_SIZE + ZMP_OSINFO_DATA_SIZE;
+  return EFI_SUCCESS;
+}
+
+//
+// Build a CPUID response: [type][vendor 12][signature u32 LE]
+// [family u16 LE][model u8][stepping u8]. Vendor is the CPUID leaf 0 string
+// (EBX, EDX, ECX); signature is CPUID leaf 1 EAX; family/model are the AMD
+// effective values.
+//
+#define ZMP_CPUINFO_DATA_SIZE  20
+
+STATIC
+EFI_STATUS
+BuildCpuInfo (
+  OUT UINT8  *OutFrame,
+  IN  UINTN  OutCapacity,
+  OUT UINTN  *OutLen
+  )
+{
+  UINT32  Ebx;
+  UINT32  Ecx;
+  UINT32  Edx;
+  UINT32  Signature;
+  UINT32  BaseFamily;
+  UINT32  BaseModel;
+  UINT32  ExtFamily;
+  UINT32  ExtModel;
+  UINT16  Family;
+  UINT8   Model;
+  UINT8   Stepping;
+  UINTN   Pos;
+
+  if (OutCapacity < ZMP_MSG_TYPE_SIZE + ZMP_CPUINFO_DATA_SIZE) {
+    return EFI_BUFFER_TOO_SMALL;
+  }
+
+  Ebx       = 0;
+  Ecx       = 0;
+  Edx       = 0;
+  Signature = 0;
+  AsmCpuid (0, NULL, &Ebx, &Ecx, &Edx);       // vendor string: EBX, EDX, ECX
+  AsmCpuid (1, &Signature, NULL, NULL, NULL); // family/model/stepping signature
+
+  BaseFamily = (Signature >> 8) & 0xF;
+  BaseModel  = (Signature >> 4) & 0xF;
+  Stepping   = (UINT8)(Signature & 0xF);
+  ExtFamily  = (Signature >> 20) & 0xFF;
+  ExtModel   = (Signature >> 16) & 0xF;
+
+  Family = (UINT16)((BaseFamily == 0xF) ? (BaseFamily + ExtFamily) : BaseFamily);
+  Model  = (UINT8)((BaseFamily == 0xF) ? ((ExtModel << 4) | BaseModel) : BaseModel);
+
+  Pos             = 0;
+  OutFrame[Pos++] = (UINT8)(ZMP_MSG_CPUID & 0xFF);
+  OutFrame[Pos++] = (UINT8)(ZMP_MSG_CPUID >> 8);
+
+  CopyMem (OutFrame + Pos, &Ebx, sizeof (UINT32));
+  Pos += sizeof (UINT32);
+  CopyMem (OutFrame + Pos, &Edx, sizeof (UINT32));
+  Pos += sizeof (UINT32);
+  CopyMem (OutFrame + Pos, &Ecx, sizeof (UINT32));
+  Pos += sizeof (UINT32);
+
+  OutFrame[Pos++] = (UINT8)(Signature & 0xFF);
+  OutFrame[Pos++] = (UINT8)((Signature >> 8) & 0xFF);
+  OutFrame[Pos++] = (UINT8)((Signature >> 16) & 0xFF);
+  OutFrame[Pos++] = (UINT8)((Signature >> 24) & 0xFF);
+
+  OutFrame[Pos++] = (UINT8)(Family & 0xFF);
+  OutFrame[Pos++] = (UINT8)(Family >> 8);
+  OutFrame[Pos++] = Model;
+  OutFrame[Pos++] = Stepping;
+
+  *OutLen = Pos;
   return EFI_SUCCESS;
 }
 
@@ -165,9 +241,13 @@ ZmpDispatch (
       *OutLen = InLen;
       return EFI_SUCCESS;
 
-    case ZMP_MSG_GETOSINFO:
-      ConsolePrint (L"ZMP: GETOSINFO\n");
+    case ZMP_MSG_OSINFO:
+      ConsolePrint (L"ZMP: OSINFO\n");
       return BuildOsInfo (OutFrame, OutCapacity, OutLen);
+
+    case ZMP_MSG_CPUID:
+      ConsolePrint (L"ZMP: CPUID\n");
+      return BuildCpuInfo (OutFrame, OutCapacity, OutLen);
 
     default:
       ConsolePrint (L"ZMP: unknown command 0x%04x\n", (UINT32)Type);

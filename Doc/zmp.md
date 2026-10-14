@@ -48,7 +48,7 @@ Sent by the device when a request cannot be handled.
 
 The response repeats the request: same `type`, same `data`.
 
-### 3.3 GETOSINFO (`type` = 0x0002)
+### 3.3 OSINFO (`type` = 0x0002)
 
 Request `data` is empty. The response `data` is a fixed binary structure
 (multi-byte fields little-endian). Offsets are within `data`, after the `type`:
@@ -62,3 +62,16 @@ Request `data` is empty. The response `data` is a fixed binary structure
 |      4 | 2    | `build_year`  | Build year (e.g. 2026).          |
 |      6 | 1    | `build_month` | Build month (1-12).              |
 |      7 | 1    | `build_day`   | Build day (1-31).                |
+
+### 3.4 CPUID (`type` = 0x0003)
+
+Request `data` is empty. The response `data` is a fixed binary structure
+(multi-byte fields little-endian). Offsets are within `data`, after the `type`:
+
+| Offset | Size | Field       | Description                                          |
+| -----: | ---- | ----------- | ---------------------------------------------------- |
+|      0 | 12   | `vendor`    | CPUID leaf 0 vendor string (e.g. `AuthenticAMD`), not NUL-terminated. |
+|     12 | 4    | `signature` | CPUID leaf 1 EAX (encodes family/model/stepping).    |
+|     16 | 2    | `family`    | Effective CPU family.                                |
+|     18 | 1    | `model`     | Effective CPU model.                                 |
+|     19 | 1    | `stepping`  | CPU stepping.                                        |

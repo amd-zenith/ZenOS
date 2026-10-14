@@ -1,0 +1,26 @@
+# EDK II files use CRLF
+*.c     text eol=crlf
+*.h     text eol=crlf
+*.inf   text eol=crlf
+*.dec   text eol=crlf
+*.dsc   text eol=crlf
+*.fdf   text eol=crlf
+*.nasm  text eol=crlf
+*.txt   text eol=crlf
+
+# Others use LF.
+*.py    text eol=lf
+*.sh    text eol=lf
+*.yml   text eol=lf
+*.yaml  text eol=lf
+*.md    text eol=lf
+*.json  text eol=lf
+.gitattributes text eol=lf
+.editorconfig  text eol=lf
+
+# Binaries
+*.efi   binary
+*.img   binary
+*.bin   binary
+*.png   binary
+*.jpg   binary

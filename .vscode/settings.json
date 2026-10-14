@@ -1,0 +1,22 @@
+{
+  // Whitespace baseline (also enforced by .editorconfig)
+  "files.trimTrailingWhitespace": true,
+  "files.insertFinalNewline": true,
+  // EDK II headers are C, not C++
+  "files.associations": {
+    "*.h": "c"
+  },
+  // C formatting tool is uncrustify
+  "customLocalFormatters.formatters": [
+    {
+      "command": "uncrustify -q -c edk2/.pytool/Plugin/UncrustifyCheck/uncrustify.cfg --assume \"${file}\"",
+      "languages": [
+        "c"
+      ]
+    }
+  ],
+  "[c]": {
+    "editor.defaultFormatter": "jkillian.custom-local-formatters",
+    "editor.formatOnSave": false
+  }
+}

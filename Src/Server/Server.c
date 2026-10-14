@@ -146,8 +146,37 @@ TcpTransmitAll (
 }
 
 //
-// Serve one connection: read u32-length-prefixed frames and echo each back,
-// until the peer closes or an error occurs.
+// Gracefully close a connection (send FIN) so the peer sees a clean disconnect
+// instead of a hang, then let the caller release the child.
+//
+STATIC
+VOID
+TcpClose (
+  IN EFI_TCP4_PROTOCOL  *Conn
+  )
+{
+  EFI_STATUS            Status;
+  EFI_TCP4_CLOSE_TOKEN  CloseToken;
+
+  ZeroMem (&CloseToken, sizeof (CloseToken));
+  CloseToken.AbortOnClose           = FALSE; // graceful close (FIN), not a reset
+  CloseToken.CompletionToken.Status = EFI_NOT_READY;
+
+  Status = gBS->CreateEvent (EVT_NOTIFY_SIGNAL, TPL_CALLBACK, NullNotify, NULL, &CloseToken.CompletionToken.Event);
+  if (EFI_ERROR (Status)) {
+    return;
+  }
+
+  if (!EFI_ERROR (Conn->Close (Conn, &CloseToken))) {
+    WaitToken (Conn, &CloseToken.CompletionToken);
+  }
+
+  gBS->CloseEvent (CloseToken.CompletionToken.Event);
+}
+
+//
+// Serve one connection: read u16-length-prefixed frames, dispatch each as a ZMP
+// message and send the response, until the peer closes or an error occurs.
 //
 STATIC
 VOID
@@ -353,6 +382,8 @@ ServerRun (
       }
 
       ServeConnection (Conn);
+      TcpClose (Conn);
+      ConsolePrint (L"Client disconnected\n");
 
       gBS->CloseProtocol (ListenToken.NewChildHandle, &gEfiTcp4ProtocolGuid, gImageHandle, NULL);
     }

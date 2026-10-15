@@ -6,6 +6,9 @@
 /Reports/
 *.log
 
+# Generated at build time
+/Src/GitVersion.h
+
 # Python
 __pycache__/
 venv/

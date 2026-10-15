@@ -70,6 +70,8 @@ Offsets are within `data`, after the `type`:
 |      6 | 1    | `build_month` | Build month (1-12).     |
 |      7 | 1    | `build_day`   | Build day (1-31).       |
 
+`ver_major/minor/patch` are derived at build time from the most recent `vX.Y.Z` git tag.
+
 ### 3.4 MPINFO (`type` = 0x0003)
 
 Report the device's processor topology (from `EFI_MP_SERVICES_PROTOCOL`).

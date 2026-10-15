@@ -53,12 +53,27 @@
 #define ZMP_ERR_BUFFER_NOT_READY 0x0008   // the buffer is empty or incomplete
 
 //
-// Version info reported by OSINFO.
+// ZMP protocol version (independent of the ZenOS software version below).
 //
-#define ZMP_VERSION      1   // ZMP protocol version
-#define ZENOS_VER_MAJOR  0   // keep in sync with ZenOS.inf VERSION_STRING
+#define ZMP_VERSION  1
+
+//
+// ZenOS software version, reported by OSINFO. GitVersion.h is generated at build time
+// by PlatformBuild.py (PlatformPreBuild) from the most recent "vX.Y.Z" git tag. The
+// fallback below keeps this file compilable in an editor, or in a build that skips that
+// prebuild step.
+//
+#if defined (__has_include)
+#if __has_include ("GitVersion.h")
+#include "GitVersion.h"
+#endif
+#endif
+
+#ifndef ZENOS_VER_MAJOR
+#define ZENOS_VER_MAJOR  0
 #define ZENOS_VER_MINOR  0
-#define ZENOS_VER_PATCH  1
+#define ZENOS_VER_PATCH  0
+#endif
 
 //
 // Compiler build date, "Mmm dd yyyy" (day space-padded), e.g. "Oct 14 2026".

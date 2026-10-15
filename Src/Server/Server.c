@@ -15,7 +15,12 @@
 #include "Zmp/Zmp.h"
 
 #define SERVER_POLL_INTERVAL_US  1000
-#define ZMP_MAX_FRAME            4096
+//
+// Must hold the largest message: an UPLOAD carrying a whole 16 KiB microcode blob
+// plus its header fields, with headroom. The u16 frame length still caps a single
+// frame at 65535; larger blobs would arrive chunked.
+//
+#define ZMP_MAX_FRAME            32768
 
 STATIC UINT8  mFrameBuf[ZMP_MAX_FRAME];
 STATIC UINT8  mRespBuf[ZMP_MAX_FRAME];

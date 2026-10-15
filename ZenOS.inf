@@ -23,8 +23,8 @@
   Src/Zmp/Zmp.h
   Src/Mp/Mp.c
   Src/Mp/Mp.h
-  Src/Ucode/Ucode.c
-  Src/Ucode/Ucode.h
+  Src/Buffer/Buffer.c
+  Src/Buffer/Buffer.h
   Src/Firmware/Firmware.c
   Src/Firmware/Firmware.h
   Src/Net/Net.c

@@ -11,30 +11,39 @@
 #include "Console/Console.h"
 #include "Fault/Fault.h"
 #include "Mp/Mp.h"
-#include "Ucode/Ucode.h"
+#include "Buffer/Buffer.h"
 
 #define ZMP_MSG_TYPE_SIZE  2       // u16 little-endian message type
 
 //
 // Message types.
 //
-#define ZMP_MSG_ERROR     0x0000   // device -> host: a request could not be handled
-#define ZMP_MSG_PING      0x0001   // echo: response repeats the request
-#define ZMP_MSG_OSINFO    0x0002   // host -> device: report ZenOS information
-#define ZMP_MSG_MPINFO    0x0003   // host -> device: report the processor topology
-#define ZMP_MSG_CPUID     0x0004   // host -> device: report CPU identity
-#define ZMP_MSG_READMSR    0x0005  // host -> device: read an MSR on a core
-#define ZMP_MSG_WRITEMSR   0x0006  // host -> device: write an MSR on a core
-#define ZMP_MSG_APPLYUCODE 0x0007  // host -> device: apply a microcode patch on a core
+// Commands up to CPUID need no device buffer; buffer management comes next, then
+// the operations that may consume a buffer.
+#define ZMP_MSG_ERROR      0x0000  // device -> host: a request could not be handled
+#define ZMP_MSG_PING       0x0001  // echo: response repeats the request
+#define ZMP_MSG_OSINFO     0x0002  // host -> device: report ZenOS information
+#define ZMP_MSG_MPINFO     0x0003  // host -> device: report the processor topology
+#define ZMP_MSG_CPUID      0x0004  // host -> device: report CPU identity
+#define ZMP_MSG_BUFUPLOAD  0x0005  // host -> device: store a blob into a device buffer
+#define ZMP_MSG_BUFINFO    0x0006  // host -> device: report a device buffer's state
+#define ZMP_MSG_READMSR    0x0007  // host -> device: read an MSR on a core
+#define ZMP_MSG_WRITEMSR   0x0008  // host -> device: write an MSR on a core
 
 //
 // ERROR codes (the data of an ERROR message, u16 little-endian).
 //
-#define ZMP_ERR_UNKNOWN_TYPE  0x0001
-#define ZMP_ERR_BAD_REQUEST   0x0002
-#define ZMP_ERR_MSR_FAULT     0x0003   // the MSR access raised a CPU exception
-#define ZMP_ERR_UNAVAILABLE   0x0004   // a required service/protocol is unavailable
-#define ZMP_ERR_BAD_CORE      0x0005   // the target core is invalid or unreachable
+// Ordered general-to-specific for reuse: request validation first, then a
+// generic execution fault and resource errors, then the specific target
+// selectors. A code is meant to be reusable across every command it can apply to.
+#define ZMP_ERR_UNKNOWN_TYPE     0x0001   // unknown message type
+#define ZMP_ERR_BAD_FRAME        0x0002   // frame malformed or too short to hold a type
+#define ZMP_ERR_BAD_PARAM        0x0003   // a command parameter is missing/malformed/out of range
+#define ZMP_ERR_EXEC_FAULT       0x0004   // a sandboxed operation raised a CPU exception (caught)
+#define ZMP_ERR_UNAVAILABLE      0x0005   // a required service/protocol is unavailable
+#define ZMP_ERR_BAD_CORE         0x0006   // the target core is invalid or unreachable
+#define ZMP_ERR_BAD_BUFFER       0x0007   // the buffer index is out of range
+#define ZMP_ERR_BUFFER_NOT_READY 0x0008   // the buffer is empty or incomplete
 
 //
 // Version info reported by OSINFO.
@@ -354,7 +363,7 @@ RunMsrOnCore (
 
   if (Op->Faulted) {
     ConsolePrint (L"ZMP:   faulted (%a)\n", FaultName (Op->Vector));
-    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_MSR_FAULT);
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_EXEC_FAULT);
   }
 
   *Ok = TRUE;
@@ -380,8 +389,8 @@ HandleReadMsr (
   BOOLEAN          Ok;
 
   if (InLen < ZMP_MSG_TYPE_SIZE + 2 * sizeof (UINT32)) {
-    ConsolePrint (L"ZMP: READMSR bad request\n");
-    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_REQUEST);
+    ConsolePrint (L"ZMP: READMSR bad parameters\n");
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_PARAM);
   }
 
   Core        = ReadU32LE (InFrame, ZMP_MSG_TYPE_SIZE);
@@ -425,8 +434,8 @@ HandleWriteMsr (
   BOOLEAN          Ok;
 
   if (InLen < ZMP_MSG_TYPE_SIZE + 2 * sizeof (UINT32) + sizeof (UINT64)) {
-    ConsolePrint (L"ZMP: WRITEMSR bad request\n");
-    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_REQUEST);
+    ConsolePrint (L"ZMP: WRITEMSR bad parameters\n");
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_PARAM);
   }
 
   Core       = ReadU32LE (InFrame, ZMP_MSG_TYPE_SIZE);
@@ -452,12 +461,17 @@ HandleWriteMsr (
 }
 
 //
-// APPLYUCODE: request [type][u32 core][patch bytes]; response
-// [type][u64 old_rev][u64 new_rev] (patch level before/after, read on the core).
+// BUFUPLOAD: request [type][u16 buffer][u32 offset][u32 total][data]; response
+// [type][u16 buffer][u32 received][u32 total][u8 ready][u32 crc32][u64 address], LE.
+// Single-shot upload = offset 0, total = len(data), one frame. Chunked = ordered
+// frames with increasing offset. The device CRC32s the buffer once complete, and
+// reports its (identity-mapped, so physical) address for use with e.g. WRITEMSR.
 //
+#define ZMP_BUFUPLOAD_HDR  (ZMP_MSG_TYPE_SIZE + sizeof (UINT16) + 2 * sizeof (UINT32))
+
 STATIC
 EFI_STATUS
-HandleApplyUcode (
+HandleBufUpload (
   IN  CONST UINT8  *InFrame,
   IN  UINTN        InLen,
   OUT UINT8        *OutFrame,
@@ -465,55 +479,115 @@ HandleApplyUcode (
   OUT UINTN        *OutLen
   )
 {
-  UCODE_RESULT  Res;
-  CONST UINT8   *Patch;
-  UINTN         PatchLen;
-  UINT32        Core;
   EFI_STATUS    Status;
+  UINT16        Index;
+  UINT32        Offset;
+  UINT32        Total;
+  UINT32        Received;
+  UINT32        Crc;
+  UINT64        Address;
+  BUFFER_STATE  State;
+  UINTN         Pos;
 
-  if (InLen <= ZMP_MSG_TYPE_SIZE + sizeof (UINT32)) {
-    ConsolePrint (L"ZMP: APPLYUCODE bad request\n");
-    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_REQUEST);
+  if (InLen <= ZMP_BUFUPLOAD_HDR) {
+    ConsolePrint (L"ZMP: BUFUPLOAD bad parameters\n");
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_PARAM);
   }
 
-  Core     = ReadU32LE (InFrame, ZMP_MSG_TYPE_SIZE);
-  Patch    = InFrame + ZMP_MSG_TYPE_SIZE + sizeof (UINT32);
-  PatchLen = InLen - ZMP_MSG_TYPE_SIZE - sizeof (UINT32);
-  ConsolePrint (L"ZMP: APPLYUCODE core %u (%u bytes)\n", Core, (UINT32)PatchLen);
+  Index  = (UINT16)(InFrame[ZMP_MSG_TYPE_SIZE] | ((UINT16)InFrame[ZMP_MSG_TYPE_SIZE + 1] << 8));
+  Offset = ReadU32LE (InFrame, ZMP_MSG_TYPE_SIZE + sizeof (UINT16));
+  Total  = ReadU32LE (InFrame, ZMP_MSG_TYPE_SIZE + sizeof (UINT16) + sizeof (UINT32));
+  ConsolePrint (L"ZMP: BUFUPLOAD buf %u off %u total %u (%u bytes)\n", Index, Offset, Total, (UINT32)(InLen - ZMP_BUFUPLOAD_HDR));
 
-  Status = UcodeApply (Core, Patch, PatchLen, &Res);
+  Status = BufferUpload (Index, Offset, Total, InFrame + ZMP_BUFUPLOAD_HDR, InLen - ZMP_BUFUPLOAD_HDR);
   if (EFI_ERROR (Status)) {
-    if (Status == EFI_BAD_BUFFER_SIZE) {
-      return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_REQUEST);
+    if (Status == EFI_NOT_FOUND) {
+      return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_BUFFER);
     }
+
     if (Status == EFI_OUT_OF_RESOURCES) {
       return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_UNAVAILABLE);
     }
-    ConsolePrint (L"ZMP:   core %u unreachable (%r)\n", Core, Status);
-    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_CORE);
+
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_PARAM);
   }
 
-  if (!Res.SandboxOk) {
-    ConsolePrint (L"ZMP:   fault sandbox unavailable on core %u\n", Core);
-    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_UNAVAILABLE);
-  }
+  BufferQuery (Index, &State, &Received, &Total, &Crc, &Address);
 
-  if (Res.Faulted) {
-    ConsolePrint (L"ZMP:   faulted (%a)\n", FaultName (Res.Vector));
-    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_MSR_FAULT);
-  }
-
-  ConsolePrint (L"ZMP:   patch level 0x%lx -> 0x%lx\n", Res.OldRev, Res.NewRev);
-
-  if (OutCapacity < ZMP_MSG_TYPE_SIZE + 2 * sizeof (UINT64)) {
+  if (OutCapacity < ZMP_MSG_TYPE_SIZE + sizeof (UINT16) + 2 * sizeof (UINT32) + 1 + sizeof (UINT32) + sizeof (UINT64)) {
     return EFI_BUFFER_TOO_SMALL;
   }
 
-  OutFrame[0] = (UINT8)(ZMP_MSG_APPLYUCODE & 0xFF);
-  OutFrame[1] = (UINT8)(ZMP_MSG_APPLYUCODE >> 8);
-  CopyMem (OutFrame + ZMP_MSG_TYPE_SIZE, &Res.OldRev, sizeof (UINT64));
-  CopyMem (OutFrame + ZMP_MSG_TYPE_SIZE + sizeof (UINT64), &Res.NewRev, sizeof (UINT64));
-  *OutLen = ZMP_MSG_TYPE_SIZE + 2 * sizeof (UINT64);
+  Pos             = 0;
+  OutFrame[Pos++] = (UINT8)(ZMP_MSG_BUFUPLOAD & 0xFF);
+  OutFrame[Pos++] = (UINT8)(ZMP_MSG_BUFUPLOAD >> 8);
+  OutFrame[Pos++] = (UINT8)(Index & 0xFF);
+  OutFrame[Pos++] = (UINT8)(Index >> 8);
+  CopyMem (OutFrame + Pos, &Received, sizeof (UINT32));
+  Pos += sizeof (UINT32);
+  CopyMem (OutFrame + Pos, &Total, sizeof (UINT32));
+  Pos += sizeof (UINT32);
+  OutFrame[Pos++] = (UINT8)((State == BufferReady) ? 1 : 0);
+  CopyMem (OutFrame + Pos, &Crc, sizeof (UINT32));
+  Pos += sizeof (UINT32);
+  CopyMem (OutFrame + Pos, &Address, sizeof (UINT64));
+  Pos += sizeof (UINT64);
+  *OutLen = Pos;
+  return EFI_SUCCESS;
+}
+
+//
+// BUFINFO: request [type][u16 buffer]; response
+// [type][u16 buffer][u8 state][u32 length][u32 crc32][u64 address], all LE.
+//
+STATIC
+EFI_STATUS
+HandleBufInfo (
+  IN  CONST UINT8  *InFrame,
+  IN  UINTN        InLen,
+  OUT UINT8        *OutFrame,
+  IN  UINTN        OutCapacity,
+  OUT UINTN        *OutLen
+  )
+{
+  EFI_STATUS    Status;
+  UINT16        Index;
+  UINT32        Received;
+  UINT32        Crc;
+  UINT64        Address;
+  BUFFER_STATE  State;
+  UINTN         Pos;
+
+  if (InLen < ZMP_MSG_TYPE_SIZE + sizeof (UINT16)) {
+    ConsolePrint (L"ZMP: BUFINFO bad parameters\n");
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_PARAM);
+  }
+
+  Index  = (UINT16)(InFrame[ZMP_MSG_TYPE_SIZE] | ((UINT16)InFrame[ZMP_MSG_TYPE_SIZE + 1] << 8));
+  Status = BufferQuery (Index, &State, &Received, NULL, &Crc, &Address);
+  if (EFI_ERROR (Status)) {
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_BUFFER);
+  }
+
+  ConsolePrint (L"ZMP: BUFINFO buf %u (state %u, %u bytes)\n", Index, (UINT32)State, Received);
+
+  if (OutCapacity < ZMP_MSG_TYPE_SIZE + sizeof (UINT16) + 1 + 2 * sizeof (UINT32) + sizeof (UINT64)) {
+    return EFI_BUFFER_TOO_SMALL;
+  }
+
+  Pos             = 0;
+  OutFrame[Pos++] = (UINT8)(ZMP_MSG_BUFINFO & 0xFF);
+  OutFrame[Pos++] = (UINT8)(ZMP_MSG_BUFINFO >> 8);
+  OutFrame[Pos++] = (UINT8)(Index & 0xFF);
+  OutFrame[Pos++] = (UINT8)(Index >> 8);
+  OutFrame[Pos++] = (UINT8)State;
+  CopyMem (OutFrame + Pos, &Received, sizeof (UINT32));
+  Pos += sizeof (UINT32);
+  CopyMem (OutFrame + Pos, &Crc, sizeof (UINT32));
+  Pos += sizeof (UINT32);
+  CopyMem (OutFrame + Pos, &Address, sizeof (UINT64));
+  Pos += sizeof (UINT64);
+  *OutLen = Pos;
   return EFI_SUCCESS;
 }
 
@@ -591,8 +665,8 @@ ZmpDispatch (
   UINT16  Type;
 
   if (InLen < ZMP_MSG_TYPE_SIZE) {
-    ConsolePrint (L"ZMP: bad request\n");
-    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_REQUEST);
+    ConsolePrint (L"ZMP: bad frame\n");
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_FRAME);
   }
 
   Type = (UINT16)(InFrame[0] | (InFrame[1] << 8));
@@ -622,14 +696,17 @@ ZmpDispatch (
       ConsolePrint (L"ZMP: CPUID\n");
       return BuildCpuInfo (OutFrame, OutCapacity, OutLen);
 
+    case ZMP_MSG_BUFUPLOAD:
+      return HandleBufUpload (InFrame, InLen, OutFrame, OutCapacity, OutLen);
+
+    case ZMP_MSG_BUFINFO:
+      return HandleBufInfo (InFrame, InLen, OutFrame, OutCapacity, OutLen);
+
     case ZMP_MSG_READMSR:
       return HandleReadMsr (InFrame, InLen, OutFrame, OutCapacity, OutLen);
 
     case ZMP_MSG_WRITEMSR:
       return HandleWriteMsr (InFrame, InLen, OutFrame, OutCapacity, OutLen);
-
-    case ZMP_MSG_APPLYUCODE:
-      return HandleApplyUcode (InFrame, InLen, OutFrame, OutCapacity, OutLen);
 
     default:
       ConsolePrint (L"ZMP: unknown command 0x%04x\n", (UINT32)Type);

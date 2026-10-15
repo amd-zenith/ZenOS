@@ -19,7 +19,7 @@ A frame is an opaque sequence of bytes, delimited with a length prefix.
 
 The receiver reads 2 bytes to obtain the frame length, then reads exactly that many bytes of the frame and forwards it to the next layer.
 
-The device accepts frames up to 4096 bytes.
+The device accepts frames up to 32768 bytes.
 A larger `frame_len` closes the connection.
 
 ## 3. Message
@@ -39,13 +39,16 @@ A bad or unknown message returns an ERROR (3.1).
 Sent by the device when a request cannot be handled.
 `data` is a u16 little-endian error code:
 
-| Code   | Meaning                                                     |
-| ------ | ----------------------------------------------------------- |
-| 0x0001 | Unknown message type.                                       |
-| 0x0002 | Bad request (frame malformed or wrong length).              |
-| 0x0003 | MSR access faulted (a CPU exception, e.g. #GP, was caught). |
-| 0x0004 | A required service/protocol is unavailable.                 |
-| 0x0005 | The target core is invalid or unreachable.                  |
+| Code   | Meaning                                                          |
+| ------ | ---------------------------------------------------------------- |
+| 0x0001 | Unknown message type.                                            |
+| 0x0002 | Bad frame (malformed or too short to contain a message type).    |
+| 0x0003 | Bad command parameter (missing, malformed, or out of range).     |
+| 0x0004 | A sandboxed operation raised a CPU exception (e.g. #GP), caught. |
+| 0x0005 | A required service or protocol is unavailable.                   |
+| 0x0006 | The target core is invalid or unreachable.                       |
+| 0x0007 | The buffer index is out of range.                                |
+| 0x0008 | The buffer is empty or incomplete.                               |
 
 ### 3.2 PING (`type` = 0x0001)
 
@@ -107,11 +110,67 @@ Offsets are within `data`, after the `type`:
 |     18 | 1    | `model`     | Effective CPU model.                                                  |
 |     19 | 1    | `stepping`  | CPU stepping.                                                         |
 
-### 3.6 READMSR (`type` = 0x0005)
+### 3.6 BUFUPLOAD (`type` = 0x0005)
+
+Store a blob into one of the device's fixed buffers for later reuse. The device has
+a small pool of page-aligned buffers, each up to 16 KiB. A blob can then be used by
+other commands via its reported `address`, for example to apply microcode (WRITEMSR
+the address to 0xC0010020) or to run as code later.
+
+A buffer is filled in one shot (`offset` = 0, `total` = `len(data)`, one frame) or
+in ordered chunks (increasing `offset`, equal to the bytes already received, with a
+constant `total`). When `offset + len(data)` reaches `total` the buffer becomes
+*ready* and the device computes a CRC32 over its contents (standard IEEE CRC-32).
+The `address` is the buffer's device address; UEFI identity-maps memory, so it is
+also the physical address other commands need.
+
+Errors: 0x0007 buffer index out of range, 0x0003 bad `total`/`offset`/ordering.
+
+Request `data`:
+
+| Offset | Size   | Field    | Description                               |
+| -----: | ------ | -------- | ----------------------------------------- |
+|      0 | 2      | `buffer` | Target buffer index, little-endian.       |
+|      2 | 4      | `offset` | Byte offset to write at, little-endian.   |
+|      6 | 4      | `total`  | Full blob size, little-endian (<= 16384). |
+|     10 | *rest* | `data`   | Chunk bytes (`offset + len <= total`).    |
+
+Response `data`:
+
+| Offset | Size | Field      | Description                                                       |
+| -----: | ---- | ---------- | ----------------------------------------------------------------- |
+|      0 | 2    | `buffer`   | Buffer index, little-endian.                                      |
+|      2 | 4    | `received` | Bytes stored so far, little-endian.                               |
+|      6 | 4    | `total`    | Full blob size, little-endian.                                    |
+|     10 | 1    | `ready`    | 1 when `received == total`, else 0.                               |
+|     11 | 4    | `crc32`    | CRC32 of the buffer when ready, else 0.                           |
+|     15 | 8    | `address`  | Buffer device/physical address, little-endian (0 if unallocated). |
+
+### 3.7 BUFINFO (`type` = 0x0006)
+
+Report a buffer's state. Errors: 0x0007 buffer index out of range.
+
+Request `data`:
+
+| Offset | Size | Field    | Description                  |
+| -----: | ---- | -------- | ---------------------------- |
+|      0 | 2    | `buffer` | Buffer index, little-endian. |
+
+Response `data`:
+
+| Offset | Size | Field     | Description                                                       |
+| -----: | ---- | --------- | ----------------------------------------------------------------- |
+|      0 | 2    | `buffer`  | Buffer index, little-endian.                                      |
+|      2 | 1    | `state`   | 0 empty, 1 filling, 2 ready.                                      |
+|      3 | 4    | `length`  | Bytes stored, little-endian.                                      |
+|      7 | 4    | `crc32`   | CRC32 when ready, else 0, little-endian.                          |
+|     11 | 8    | `address` | Buffer device/physical address, little-endian (0 if unallocated). |
+
+### 3.8 READMSR (`type` = 0x0007)
 
 Read a Model-Specific Register on a chosen core (`core` is a processor number from MPINFO).
 It runs under the fault sandbox:
-  - A faulting write replies with ERROR code 0x0003
+  - A faulting read replies with ERROR code 0x0003
   - An invalid/unreachable core replies with 0x0005
 
 Request `data`:
@@ -127,12 +186,12 @@ Response `data`:
 | -----: | ---- | ------- | -------------------------------------------- |
 |      0 | 8    | `value` | MSR value (EDX:EAX), unsigned little-endian. |
 
-### 3.7 WRITEMSR (`type` = 0x0006)
+### 3.9 WRITEMSR (`type` = 0x0008)
 
 Write a Model-Specific Register on a chosen core (`core` is a processor number from MPINFO).
 It runs under the fault sandbox:
-  - A faulting write replies with ERROR code 0x0003
-  - An invalid/unreachable core replies with 0x0005
+  - A faulting write replies with ERROR code 0x0004
+  - An invalid/unreachable core replies with 0x0006
 On success the response `data` is empty.
 
 Request `data`:
@@ -143,30 +202,4 @@ Request `data`:
 |      4 | 4    | `index` | MSR index (ECX), unsigned little-endian.          |
 |      8 | 8    | `value` | Value to write (EDX:EAX), unsigned little-endian. |
 
-Response `data` is empty (`type` = 0x0006 with no payload).
-
-### 3.8 APPLYUCODE (`type` = 0x0007)
-
-Apply an AMD microcode patch on a chosen core (`core` is a processor number from
-MPINFO §3.4). The device copies the blob into a page-aligned buffer and, on the
-target core under the fault sandbox, writes its address to the AMD patch-loader MSR
-and reads the patch level (`RDMSR 0x8B`) before and after. The CPU validates the
-patch itself; a non-matching or rejected patch leaves the level unchanged
-(`new_rev == old_rev`) without faulting. The patch must fit in one frame (§2).
-
-Errors: 0x0005 invalid/unreachable core, 0x0003 the load faulted, 0x0004 the
-sandbox could not be armed on that core, 0x0002 the request carried no patch bytes.
-
-Request `data`:
-
-| Offset | Size | Field   | Description                              |
-| -----: | ------ | ------- | ---------------------------------------- |
-|      0 | 4      | `core`  | Target processor number, little-endian.  |
-|      4 | *rest* | `patch` | Raw AMD microcode patch blob (header + data). |
-
-Response `data`:
-
-| Offset | Size | Field     | Description                                     |
-| -----: | ---- | --------- | ----------------------------------------------- |
-|      0 | 8    | `old_rev` | Patch level before the load, little-endian.     |
-|      8 | 8    | `new_rev` | Patch level after the load, little-endian.      |
+Response `data` is empty (`type` = 0x0008 with no payload).

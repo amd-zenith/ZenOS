@@ -21,6 +21,8 @@
   Src/Fault/Fault.h
   Src/Zmp/Zmp.c
   Src/Zmp/Zmp.h
+  Src/Mp/Mp.c
+  Src/Mp/Mp.h
   Src/Firmware/Firmware.c
   Src/Firmware/Firmware.h
   Src/Net/Net.c
@@ -49,6 +51,7 @@
   gEfiIp4Config2ProtocolGuid
   gEfiTcp4ProtocolGuid
   gEfiTcp4ServiceBindingProtocolGuid
+  gEfiMpServiceProtocolGuid
 
 [Guids]
   gEfiGlobalVariableGuid

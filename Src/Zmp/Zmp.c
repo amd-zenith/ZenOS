@@ -10,6 +10,7 @@
 #include "Zmp.h"
 #include "Console/Console.h"
 #include "Fault/Fault.h"
+#include "Mp/Mp.h"
 
 #define ZMP_MSG_TYPE_SIZE  2       // u16 little-endian message type
 
@@ -19,9 +20,10 @@
 #define ZMP_MSG_ERROR     0x0000   // device -> host: a request could not be handled
 #define ZMP_MSG_PING      0x0001   // echo: response repeats the request
 #define ZMP_MSG_OSINFO    0x0002   // host -> device: report ZenOS information
-#define ZMP_MSG_CPUID     0x0003   // host -> device: report CPU identity
-#define ZMP_MSG_READMSR   0x0004   // host -> device: read an MSR on the current core
-#define ZMP_MSG_WRITEMSR  0x0005   // host -> device: write an MSR on the current core
+#define ZMP_MSG_MPINFO    0x0003   // host -> device: report the processor topology
+#define ZMP_MSG_CPUID     0x0004   // host -> device: report CPU identity
+#define ZMP_MSG_READMSR   0x0005   // host -> device: read an MSR on the current core
+#define ZMP_MSG_WRITEMSR  0x0006   // host -> device: write an MSR on the current core
 
 //
 // ERROR codes (the data of an ERROR message, u16 little-endian).
@@ -29,6 +31,7 @@
 #define ZMP_ERR_UNKNOWN_TYPE  0x0001
 #define ZMP_ERR_BAD_REQUEST   0x0002
 #define ZMP_ERR_MSR_FAULT     0x0003   // the MSR access raised a CPU exception
+#define ZMP_ERR_UNAVAILABLE   0x0004   // a required service/protocol is unavailable
 
 //
 // Version info reported by OSINFO.
@@ -342,6 +345,68 @@ HandleWriteMsr (
   return EFI_SUCCESS;
 }
 
+//
+// MPINFO: request empty; response [type][u32 count][u32 bsp_index] followed by
+// `count` per-core records (all little-endian):
+//   [u64 apic_id][u32 flags][u32 package][u32 core][u32 thread]   (24 bytes each)
+// `flags` are the EFI StatusFlag bits: bit0 BSP, bit1 enabled, bit2 healthy.
+//
+#define ZMP_CORE_REC_SIZE  (sizeof (UINT64) + 4 * sizeof (UINT32))
+
+STATIC
+EFI_STATUS
+HandleMpInfo (
+  OUT UINT8  *OutFrame,
+  IN  UINTN  OutCapacity,
+  OUT UINTN  *OutLen
+  )
+{
+  MP_TOPOLOGY  Topo;
+  EFI_STATUS   Status;
+  UINTN        Pos;
+  UINTN        Index;
+  UINT32       U32;
+
+  Status = MpGetTopology (&Topo);
+  if (EFI_ERROR (Status)) {
+    ConsolePrint (L"ZMP: MPINFO unavailable (%r)\n", Status);
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_UNAVAILABLE);
+  }
+
+  ConsolePrint (L"ZMP: MPINFO (%u cores, BSP %u)\n", (UINT32)Topo.Count, (UINT32)Topo.BspIndex);
+
+  if (OutCapacity < ZMP_MSG_TYPE_SIZE + 2 * sizeof (UINT32) + Topo.Count * ZMP_CORE_REC_SIZE) {
+    return EFI_BUFFER_TOO_SMALL;
+  }
+
+  Pos             = 0;
+  OutFrame[Pos++] = (UINT8)(ZMP_MSG_MPINFO & 0xFF);
+  OutFrame[Pos++] = (UINT8)(ZMP_MSG_MPINFO >> 8);
+
+  U32 = (UINT32)Topo.Count;
+  CopyMem (OutFrame + Pos, &U32, sizeof (UINT32));
+  Pos += sizeof (UINT32);
+  U32 = (UINT32)Topo.BspIndex;
+  CopyMem (OutFrame + Pos, &U32, sizeof (UINT32));
+  Pos += sizeof (UINT32);
+
+  for (Index = 0; Index < Topo.Count; Index++) {
+    CopyMem (OutFrame + Pos, &Topo.Cores[Index].ApicId, sizeof (UINT64));
+    Pos += sizeof (UINT64);
+    CopyMem (OutFrame + Pos, &Topo.Cores[Index].Flags, sizeof (UINT32));
+    Pos += sizeof (UINT32);
+    CopyMem (OutFrame + Pos, &Topo.Cores[Index].Package, sizeof (UINT32));
+    Pos += sizeof (UINT32);
+    CopyMem (OutFrame + Pos, &Topo.Cores[Index].Core, sizeof (UINT32));
+    Pos += sizeof (UINT32);
+    CopyMem (OutFrame + Pos, &Topo.Cores[Index].Thread, sizeof (UINT32));
+    Pos += sizeof (UINT32);
+  }
+
+  *OutLen = Pos;
+  return EFI_SUCCESS;
+}
+
 EFI_STATUS
 ZmpDispatch (
   IN  CONST UINT8  *InFrame,
@@ -377,6 +442,9 @@ ZmpDispatch (
     case ZMP_MSG_OSINFO:
       ConsolePrint (L"ZMP: OSINFO\n");
       return BuildOsInfo (OutFrame, OutCapacity, OutLen);
+
+    case ZMP_MSG_MPINFO:
+      return HandleMpInfo (OutFrame, OutCapacity, OutLen);
 
     case ZMP_MSG_CPUID:
       ConsolePrint (L"ZMP: CPUID\n");

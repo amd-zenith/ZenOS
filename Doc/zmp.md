@@ -44,6 +44,7 @@ Sent by the device when a request cannot be handled.
 | 0x0001 | Unknown message type.                                       |
 | 0x0002 | Bad request (frame malformed or wrong length).              |
 | 0x0003 | MSR access faulted (a CPU exception, e.g. #GP, was caught). |
+| 0x0004 | A required service/protocol is unavailable.                 |
 
 ### 3.2 PING (`type` = 0x0001)
 
@@ -65,7 +66,33 @@ Offsets are within `data`, after the `type`:
 |      6 | 1    | `build_month` | Build month (1-12).     |
 |      7 | 1    | `build_day`   | Build day (1-31).       |
 
-### 3.4 CPUID (`type` = 0x0003)
+### 3.4 MPINFO (`type` = 0x0003)
+
+Report the device's processor topology (from `EFI_MP_SERVICES_PROTOCOL`).
+Request `data` is empty.
+If multi-processor services are unavailable, the device replies with ERROR code 0x0004.
+
+The response `data` is a header followed by `count` fixed-size core records (all multi-byte fields little-endian).
+Offsets are within `data`, after the `type`:
+
+| Offset | Size | Field   | Description                             |
+| -----: | ---- | ------- | --------------------------------------- |
+|      0 | 4    | `count` | Number of core records that follow.     |
+|      4 | 4    | `bsp`   | Processor number of the bootstrap core. |
+
+Each core record is 24 bytes:
+
+| Offset | Size | Field     | Description                                        |
+| -----: | ---- | --------- | -------------------------------------------------- |
+|      0 | 8    | `apic_id` | Local APIC ID.                                     |
+|      8 | 4    | `flags`   | Status bits: bit0 BSP, bit1 enabled, bit2 healthy. |
+|     12 | 4    | `package` | Physical package number.                           |
+|     16 | 4    | `core`    | Physical core number within the package.           |
+|     20 | 4    | `thread`  | Logical thread number within the core.             |
+
+A record's `index` in the list is its processor number (as used by future per-core commands).
+
+### 3.5 CPUID (`type` = 0x0004)
 
 Request `data` is empty.
 The response `data` is a fixed binary structure.
@@ -79,7 +106,7 @@ Offsets are within `data`, after the `type`:
 |     18 | 1    | `model`     | Effective CPU model.                                                  |
 |     19 | 1    | `stepping`  | CPU stepping.                                                         |
 
-### 3.5 READMSR (`type` = 0x0004)
+### 3.6 READMSR (`type` = 0x0005)
 
 Read a Model-Specific Register on the device's current core.
 The access runs under the fault sandbox.
@@ -98,7 +125,7 @@ Response `data`:
 | -----: | ---- | ------- | -------------------------------------------- |
 |      0 | 8    | `value` | MSR value (EDX:EAX), unsigned little-endian. |
 
-### 3.6 WRITEMSR (`type` = 0x0005)
+### 3.7 WRITEMSR (`type` = 0x0006)
 
 Write a Model-Specific Register on the device's current core, under the fault sandbox (a faulting write replies with ERROR code 0x0003).
 On success the response `data` is empty.
@@ -110,4 +137,4 @@ Request `data`:
 |      0 | 4    | `index` | MSR index (ECX), unsigned little-endian.          |
 |      4 | 8    | `value` | Value to write (EDX:EAX), unsigned little-endian. |
 
-Response `data` is empty (`type` = 0x0005 with no payload).
+Response `data` is empty (`type` = 0x0006 with no payload).

@@ -38,12 +38,69 @@ typedef struct {
   UINT64    Ret;           // out: the code's return value (RAX after it returns)
   UINT64    Rdtsc;         // out: elapsed TSC ticks across the call
   UINT64    Flags;         // in:  EXEC_FLAG_* (read by the trampoline)
+  UINT64    RoutineGate;   // in:  address of the routine gate (see EXEC_ROUTINE below)
 } EXEC_CONTEXT;
 
 //
 // EXEC_CONTEXT.Flags bits (read by ZenExecRun in ExecTrampoline.nasm).
 //
 #define EXEC_FLAG_STEP  0x1   // arm RFLAGS.TF so the code is single-stepped
+
+//
+// Routine gate: device routines the uploaded code can call back into by id while it
+// runs, to use device capabilities it cannot perform itself (timestamp, read/write an
+// MSR, ...). The code reads the gate address from EXEC_CONTEXT.RoutineGate and calls
+// it with:
+//   RAX = routine id, RCX = EXEC_CONTEXT*, RDX = arg1, R8 = arg2;  result in RAX.
+// An unknown id returns 0. The gate follows the MS x64 convention otherwise (callee
+// preserves RBX, RBP, RDI, RSI, RSP, R12-R15), with the id carried in RAX so the two
+// argument registers map straight through to the handler. A routine runs inside the
+// run's fault sandbox, so a routine that faults (e.g. a bad MSR) aborts the whole run
+// like any other fault.
+//
+#define EXEC_ROUTINE_TIMESTAMP  0x0001   // () -> rdtsc timestamp
+#define EXEC_ROUTINE_READ_MSR   0x0002   // (index) -> MSR value
+#define EXEC_ROUTINE_WRITE_MSR  0x0003   // (index, value) -> 0
+
+//
+// A device routine: id plus its handler. Handlers take the exec-context and up to two
+// 64-bit arguments and return a 64-bit result, all MS x64 (EFIAPI).
+//
+typedef VOID *(EFIAPI *EXEC_ROUTINE_FN)(
+  IN EXEC_CONTEXT  *Ctx,
+  IN UINT64        Arg1,
+  IN UINT64        Arg2
+  );
+
+typedef struct {
+  UINT64             Id;
+  EXEC_ROUTINE_FN    Handler;
+} EXEC_ROUTINE;
+
+/**
+  Routine gate entry (ExecRoutine.nasm). The uploaded code calls this by address with
+  the id in RAX (see the routine convention above); it marshals the call to
+  ExecRoutineInvoke and returns the routine's result. Not called from C; its address is
+  handed to the code in EXEC_CONTEXT.RoutineGate.
+**/
+VOID
+EFIAPI
+ExecRoutineGate (
+  VOID
+  );
+
+/**
+  Look up routine Id and invoke its handler with (Ctx, Arg1, Arg2); returns the
+  handler's result, or NULL (0) if the id is unknown. Called from the gate stub.
+**/
+VOID *
+EFIAPI
+ExecRoutineInvoke (
+  IN EXEC_CONTEXT  *Ctx,
+  IN UINT64        Id,
+  IN UINT64        Arg1,
+  IN UINT64        Arg2
+  );
 
 //
 // Trace single-step descriptor for ExecRunOnCore. When passed, the code is run one

@@ -20,6 +20,7 @@ STATIC_ASSERT (OFFSET_OF (EXEC_CONTEXT, CodeAddr) == 0, "trampoline expects Code
 STATIC_ASSERT (OFFSET_OF (EXEC_CONTEXT, Ret) == 64, "trampoline expects Ret at 64");
 STATIC_ASSERT (OFFSET_OF (EXEC_CONTEXT, Rdtsc) == 72, "trampoline expects Rdtsc at 72");
 STATIC_ASSERT (OFFSET_OF (EXEC_CONTEXT, Flags) == 80, "trampoline expects Flags at 80");
+STATIC_ASSERT (OFFSET_OF (EXEC_CONTEXT, RoutineGate) == 88, "uploaded code reads RoutineGate at 88");
 
 //
 // FaultProtect runs this with the EXEC_CONTEXT as its opaque argument. Keeping the
@@ -115,6 +116,11 @@ ExecRunOnCore (
 
   ZeroMem (&Op, sizeof (Op));
   Op.Ctx = Ctx;
+
+  //
+  // Expose the routine gate so the code can call device routines by id (see Exec.h).
+  //
+  Ctx->RoutineGate = (UINT64)(UINTN)ExecRoutineGate;
 
   if (Hwbp != NULL) {
     Op.Hwbp  = TRUE;

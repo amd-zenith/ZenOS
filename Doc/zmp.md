@@ -294,12 +294,24 @@ register block), not an ERROR.
 
 On entry the code receives a pointer to its exec-context in `RAX`. The exec-context
 is a flat array of unsigned 64-bit fields: `code_addr`, `in_addr`, `in_len`,
-`out_addr`, `out_len`, `scratch_addr`, `scratch_len`, `core_id`, `ret`, `rdtsc`
-(offsets 0, 8, 16, ...). In v1 only `code_addr`, `out_addr`/`out_len` (the output
-buffer) and `core_id` are populated. The code returns a value in `RAX` (reported as
-`rax`) and may write bulk output into the output buffer; `rdtsc` is the elapsed
-timestamp-counter delta across the call. On a fault, `rax` and `rdtsc` are 0 and the
-register block carries the state (also latched for GETREGS).
+`out_addr`, `out_len`, `scratch_addr`, `scratch_len`, `core_id`, `ret`, `rdtsc`,
+`flags`, `routine_gate` (offsets 0, 8, 16, ...; `routine_gate` is at offset 88). In v1
+`code_addr`, `out_addr`/`out_len` (the output buffer), `core_id` and `routine_gate` are
+populated. The code returns a value in `RAX` (reported as `rax`) and may write bulk
+output into the output buffer; `rdtsc` is the elapsed timestamp-counter delta across the
+call. On a fault, `rax` and `rdtsc` are 0 and the register block carries the state
+(also latched for GETREGS).
+
+**Device routines.** While it runs, the code can call back into the device by id to use
+capabilities it cannot perform itself. It reads the gate address from the exec-context
+(`routine_gate`, offset 88) and calls it with `RAX` = routine id, `RCX` = exec-context,
+`RDX` = arg1, `R8` = arg2; the result comes back in `RAX`, and an unknown id returns 0.
+The id rides in `RAX` (outside the argument registers) and the gate otherwise follows
+the MS x64 convention (it preserves RBX, RBP, RDI, RSI, RSP, R12-R15; RCX/RDX/R8/R9/
+R10/R11 are volatile). A routine runs inside the run's fault sandbox, so a routine that
+faults (e.g. a bad MSR index) aborts the whole run and is reported like any other fault.
+Routine ids: `0x0001` timestamp `() -> rdtsc`, `0x0002` read MSR `(index) -> value`,
+`0x0003` write MSR `(index, value) -> 0`.
 
 `out_buf` is cleared before the run and marked fully readable, so the output is read
 back afterwards with BUFREAD, including any partial writes if the run faulted. It

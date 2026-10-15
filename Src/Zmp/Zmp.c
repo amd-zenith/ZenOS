@@ -825,11 +825,103 @@ HandleGetRegs (
 // just an int3 (0xCC) byte in the code: it raises #BP, reported like any caught fault
 // (faulted = 1, vector = 3) with the registers at the breakpoint.
 //
+// Hardware breakpoints are an optional list appended after the fixed request fields:
+// [u8 count][count x (u64 addr, u8 rw, u8 len)], up to 4. rw is 0 execute, 1 write,
+// 3 read/write; len is 1/2/4/8 (ignored for execute). They are loaded into DR0-DR3/DR7
+// on the target core for the run and cleared after; a hit raises #DB, reported like a
+// caught fault (vector 1) with the registers, and DR6 (which breakpoint) in the
+// response. Hardware breakpoints cannot be combined with STEP.
+//
 #define ZMP_EXEC_REQ_SIZE          (ZMP_MSG_TYPE_SIZE + sizeof (UINT32) + 2 * sizeof (UINT16) + 2 * sizeof (UINT32))
 #define ZMP_EXEC_DEFAULT_TIMEOUT   1000000    // 1 s when the request says 0
 #define ZMP_EXEC_MAX_TIMEOUT       10000000   // 10 s cap so a run cannot wedge control for long
 #define ZMP_EXEC_FLAG_STEP         0x1        // trace single-step (matches EXEC_FLAG_STEP)
 #define ZMP_EXEC_FLAG_ALL          (ZMP_EXEC_FLAG_STEP)
+#define ZMP_EXEC_MAX_BP            4           // DR0-DR3
+#define ZMP_EXEC_BP_REC_SIZE       (sizeof (UINT64) + 2)   // u64 addr + u8 rw + u8 len
+#define ZMP_EXEC_BP_RW_EXEC        0
+#define ZMP_EXEC_BP_RW_WRITE       1
+#define ZMP_EXEC_BP_RW_RW          3
+
+//
+// Parse the optional hardware-breakpoint list appended to an EXECUTECODE request and
+// encode it into DR0-DR3 + DR7. Returns EFI_SUCCESS with *Count breakpoints (0 if none
+// are appended), or EFI_INVALID_PARAMETER if the list is malformed/out of range.
+//
+STATIC
+EFI_STATUS
+ParseHwBreakpoints (
+  IN  CONST UINT8  *InFrame,
+  IN  UINTN        InLen,
+  OUT EXEC_HWBP    *Hwbp,
+  OUT UINTN        *Count
+  )
+{
+  UINTN   N;
+  UINTN   Index;
+  UINTN   Off;
+  UINT64  Dr7;
+
+  *Count = 0;
+  ZeroMem (Hwbp, sizeof (*Hwbp));
+
+  if (InLen <= ZMP_EXEC_REQ_SIZE) {
+    return EFI_SUCCESS;   // no breakpoint list appended
+  }
+
+  N = InFrame[ZMP_EXEC_REQ_SIZE];   // u8 count
+  if (N == 0) {
+    return EFI_SUCCESS;
+  }
+
+  if (N > ZMP_EXEC_MAX_BP) {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  if (InLen < ZMP_EXEC_REQ_SIZE + 1 + N * ZMP_EXEC_BP_REC_SIZE) {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  Dr7 = (UINT64)BIT10;   // reserved, must be written as 1
+  Off = ZMP_EXEC_REQ_SIZE + 1;
+  for (Index = 0; Index < N; Index++) {
+    UINT64  Addr;
+    UINT8   Rw;
+    UINT8   Len;
+    UINT32  RwBits;
+    UINT32  LenBits;
+
+    CopyMem (&Addr, InFrame + Off, sizeof (UINT64));   // LE on x86
+    Rw  = InFrame[Off + 8];
+    Len = InFrame[Off + 9];
+    Off += ZMP_EXEC_BP_REC_SIZE;
+
+    if (Rw == ZMP_EXEC_BP_RW_EXEC) {
+      RwBits  = 0;
+      LenBits = 0;   // execute breakpoints must use LEN = 1 byte
+    } else if ((Rw == ZMP_EXEC_BP_RW_WRITE) || (Rw == ZMP_EXEC_BP_RW_RW)) {
+      RwBits = (Rw == ZMP_EXEC_BP_RW_WRITE) ? 1 : 3;
+      switch (Len) {
+        case 1:  LenBits = 0; break;
+        case 2:  LenBits = 1; break;
+        case 8:  LenBits = 2; break;
+        case 4:  LenBits = 3; break;
+        default: return EFI_INVALID_PARAMETER;
+      }
+    } else {
+      return EFI_INVALID_PARAMETER;
+    }
+
+    Hwbp->Dr[Index] = Addr;
+    Dr7            |= (UINT64)1 << (2 * Index);           // local enable L(i)
+    Dr7            |= (UINT64)RwBits << (16 + 4 * Index);  // R/W(i)
+    Dr7            |= (UINT64)LenBits << (18 + 4 * Index); // LEN(i)
+  }
+
+  Hwbp->Dr7 = Dr7;
+  *Count    = N;
+  return EFI_SUCCESS;
+}
 
 STATIC
 EFI_STATUS
@@ -844,6 +936,9 @@ HandleExecCode (
   EXEC_CONTEXT  Ctx;
   EXEC_STEP     StepDesc;
   EXEC_STEP     *StepPtr;
+  EXEC_HWBP     HwbpDesc;
+  EXEC_HWBP     *HwbpPtr;
+  UINTN         BpCount;
   FAULT_INFO    Regs;
   EFI_STATUS    Status;
   UINT32        Core;
@@ -855,6 +950,7 @@ HandleExecCode (
   UINT32        OutCap;
   UINT64        CodeAddr;
   UINT64        OutAddr;
+  UINT64        Dr6;
   BUFFER_STATE  CodeState;
   BOOLEAN       SandboxOk;
   BOOLEAN       Faulted;
@@ -878,6 +974,19 @@ HandleExecCode (
   // silently took effect.
   //
   if ((Flags & ~(UINT32)ZMP_EXEC_FLAG_ALL) != 0) {
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_PARAM);
+  }
+
+  //
+  // Parse any appended hardware-breakpoint list. They cannot be combined with STEP
+  // (in step mode every #DB is a single-step trap, which would swallow the breakpoint).
+  //
+  Status = ParseHwBreakpoints (InFrame, InLen, &HwbpDesc, &BpCount);
+  if (EFI_ERROR (Status)) {
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_PARAM);
+  }
+
+  if ((BpCount > 0) && ((Flags & ZMP_EXEC_FLAG_STEP) != 0)) {
     return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_PARAM);
   }
 
@@ -941,12 +1050,16 @@ HandleExecCode (
     StepPtr           = &StepDesc;
   }
 
+  HwbpPtr = (BpCount > 0) ? &HwbpDesc : NULL;
+
   ZeroMem (&Regs, sizeof (Regs));
-  Status = ExecRunOnCore (Core, &Ctx, StepPtr, Timeout, &SandboxOk, &Faulted, &Regs);
+  Status = ExecRunOnCore (Core, &Ctx, StepPtr, HwbpPtr, Timeout, &SandboxOk, &Faulted, &Regs);
   if (EFI_ERROR (Status)) {
     ConsolePrint (L"ZMP:   core %u unreachable (%r)\n", Core, Status);
     return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_CORE);
   }
+
+  Dr6 = (HwbpPtr != NULL) ? HwbpDesc.Dr6 : 0;
 
   if (!SandboxOk) {
     ConsolePrint (L"ZMP:   fault sandbox unavailable on core %u\n", Core);
@@ -961,14 +1074,14 @@ HandleExecCode (
       CopyMem (&mCoreRegs[Core], &Regs, sizeof (FAULT_INFO));
     }
 
-    ConsolePrint (L"ZMP:   code faulted (%a) at rip 0x%lx\n", FaultName (Regs.Vector), Regs.Rip);
+    ConsolePrint (L"ZMP:   code faulted (%a) at rip 0x%lx (dr6 0x%lx)\n", FaultName (Regs.Vector), Regs.Rip, Dr6);
   } else if (StepPtr != NULL) {
     ConsolePrint (L"ZMP:   code stepped, ret 0x%lx, %u trace records\n", Ctx.Ret, (UINT32)StepPtr->Records);
   } else {
     ConsolePrint (L"ZMP:   code ok, ret 0x%lx, %lu ticks\n", Ctx.Ret, Ctx.Rdtsc);
   }
 
-  if (OutCapacity < ZMP_MSG_TYPE_SIZE + 2 + 2 * sizeof (UINT64) + (Faulted ? sizeof (FAULT_INFO) : 0)) {
+  if (OutCapacity < ZMP_MSG_TYPE_SIZE + 2 + 3 * sizeof (UINT64) + (Faulted ? sizeof (FAULT_INFO) : 0)) {
     return EFI_BUFFER_TOO_SMALL;
   }
 
@@ -980,6 +1093,8 @@ HandleExecCode (
   CopyMem (OutFrame + Pos, &Ctx.Rdtsc, sizeof (UINT64));
   Pos += sizeof (UINT64);
   CopyMem (OutFrame + Pos, &Ctx.Ret, sizeof (UINT64));
+  Pos += sizeof (UINT64);
+  CopyMem (OutFrame + Pos, &Dr6, sizeof (UINT64));
   Pos += sizeof (UINT64);
   if (Faulted) {
     CopyMem (OutFrame + Pos, &Regs, sizeof (FAULT_INFO)); // packed, LE on x86

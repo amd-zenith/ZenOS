@@ -331,33 +331,49 @@ is the instruction pointer captured before that instruction executes.
 `#BP`, reported like any caught fault (`faulted` = 1, `vector` = 3) with the registers
 at the breakpoint; the reported `rip` points just past the `0xCC` byte.
 
+**Hardware breakpoints.** Up to 4 breakpoints can be loaded into the debug registers
+(DR0-DR3/DR7) for the run by appending a list after the fixed request fields:
+`[u8 count][count x (u64 addr, u8 rw, u8 len)]`. `rw` is 0 execute, 1 write, 3
+read/write; `len` is 1/2/4/8 bytes (ignored for execute; align a data address to its
+length). The device programs the registers on the target core for the run and clears
+them after, so a breakpoint is scoped to that one run. A hit raises `#DB`, reported
+like a caught fault (`faulted` = 1, `vector` = 1) with the registers, and `dr6` in the
+response tells which breakpoint(s) fired (bits B0..B3 for DR0..DR3). An execute
+breakpoint faults before the instruction runs (`rip` = the breakpoint); a data
+breakpoint traps after the access (`rip` = the following instruction). Hardware
+breakpoints cannot be combined with STEP.
+
 `out_buf` is cleared before the run and marked fully readable, so the output (or the
 STEP trace) is read back afterwards with BUFREAD, including any partial data if the
 run faulted. It must be a different buffer from `code_buf`.
 
 Errors: 0x0007 bad `code_buf`/`out_buf` index, 0x0008 `code_buf` not fully uploaded,
-0x0003 bad parameter (e.g. `code_buf` == `out_buf`, or an unknown `flags` bit), 0x0006
-invalid/unreachable core, 0x0005 the fault sandbox is unavailable on the core.
+0x0003 bad parameter (e.g. `code_buf` == `out_buf`, an unknown `flags` bit, STEP with
+hardware breakpoints, or a malformed breakpoint list), 0x0006 invalid/unreachable
+core, 0x0005 the fault sandbox is unavailable on the core.
 
-Request `data`:
+Request `data` (the breakpoint list is optional; omit it for no hardware breakpoints):
 
-| Offset | Size | Field        | Description                                         |
-| -----: | ---- | ------------ | --------------------------------------------------- |
-|      0 | 4    | `core`       | Target processor number, little-endian.             |
-|      4 | 2    | `code_buf`   | Buffer holding the code, little-endian.             |
-|      6 | 2    | `out_buf`    | Output/trace buffer (cleared first), little-endian. |
-|      8 | 4    | `timeout_us` | Run timeout in microseconds (0 = default).          |
-|     12 | 4    | `flags`      | Flag bitmask (see above).                           |
+| Offset | Size  | Field        | Description                                         |
+| -----: | ----- | ------------ | --------------------------------------------------- |
+|      0 | 4     | `core`       | Target processor number, little-endian.             |
+|      4 | 2     | `code_buf`   | Buffer holding the code, little-endian.             |
+|      6 | 2     | `out_buf`    | Output/trace buffer (cleared first), little-endian. |
+|      8 | 4     | `timeout_us` | Run timeout in microseconds (0 = default).          |
+|     12 | 4     | `flags`      | Flag bitmask (see above).                           |
+|     16 | 1     | `bp_count`   | Hardware breakpoint count (0-4), optional.          |
+|     17 | 10*N  | `bps`        | `bp_count` records of (u64 `addr`, u8 `rw`, u8 `len`). |
 
 Response `data` (the register block is present only when `faulted` is 1):
 
 | Offset | Size | Field     | Description                                                  |
 | -----: | ---- | --------- | ------------------------------------------------------------ |
 |      0 | 1    | `faulted` | 1 if the code raised a CPU exception, else 0.                |
-|      1 | 1    | `vector`  | Fault vector when `faulted` (e.g. 6 = #UD, 3 = #BP), else 0. |
+|      1 | 1    | `vector`  | Fault vector when `faulted` (e.g. 6 = #UD, 3 = #BP, 1 = #DB), else 0. |
 |      2 | 8    | `rdtsc`   | Elapsed TSC ticks across the run (0 on fault).               |
 |     10 | 8    | `rax`     | The code's return value in RAX (0 on fault).                 |
-|     18 | 216  | `regs`    | Captured `FAULT_INFO` register block, only if faulted.       |
+|     18 | 8    | `dr6`     | Debug status; bits B0..B3 say which hardware breakpoint fired. |
+|     26 | 216  | `regs`    | Captured `FAULT_INFO` register block, only if faulted.       |
 
 The `regs` block has the same 27-field layout as the GETREGS response after its
 leading `core` field (see 3.11). In STEP mode the trace length comes from the trace

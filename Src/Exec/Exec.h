@@ -58,6 +58,19 @@ typedef struct {
   UINTN     Records;     // out: number of records captured
 } EXEC_STEP;
 
+//
+// Hardware-breakpoint descriptor for ExecRunOnCore. The caller builds the raw debug
+// registers (DR0-DR3 addresses + DR7 control, already encoded); ExecRunOnCore loads
+// them on the target core before the run and clears them after. A triggered
+// breakpoint raises #DB, caught and reported like any fault. Dr6 reports the debug
+// status after the run (bits B0..B3 say which breakpoint fired).
+//
+typedef struct {
+  UINT64    Dr[4];     // in:  DR0-DR3 breakpoint linear addresses
+  UINT64    Dr7;       // in:  DR7 control word (enables + R/W + LEN)
+  UINT64    Dr6;       // out: DR6 status after the run
+} EXEC_HWBP;
+
 /**
   Assembly trampoline: call the code at Ctx->CodeAddr with a pointer to Ctx in RAX,
   saving/restoring every register the untrusted code might clobber. Fills Ctx->Ret
@@ -84,6 +97,8 @@ ZenExecRun (
   @param[in,out]  Ctx        Exec context; Ret/Rdtsc are filled on a clean return.
   @param[in,out]  Step       Trace single-step descriptor, or NULL to run normally.
                              When set, Step->Records is filled with the trace length.
+  @param[in,out]  Hwbp       Hardware-breakpoint descriptor, or NULL for none. When set,
+                             DR0-DR3/DR7 are loaded for the run and Hwbp->Dr6 is filled.
   @param[in]      TimeoutUs  Per-run timeout on an AP, microseconds.
   @param[out]     SandboxOk  TRUE if the fault sandbox came up on the target core.
   @param[out]     Faulted    TRUE if the code raised a CPU exception (caught).
@@ -97,6 +112,7 @@ ExecRunOnCore (
   IN     UINT32        Core,
   IN OUT EXEC_CONTEXT  *Ctx,
   IN OUT EXEC_STEP     *Step       OPTIONAL,
+  IN OUT EXEC_HWBP     *Hwbp       OPTIONAL,
   IN     UINTN         TimeoutUs,
   OUT    BOOLEAN       *SandboxOk,
   OUT    BOOLEAN       *Faulted,

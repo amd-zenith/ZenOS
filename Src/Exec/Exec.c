@@ -42,6 +42,10 @@ typedef struct {
   BOOLEAN         SandboxOk;   // out: the sandbox is active on the target core
   BOOLEAN         Faulted;     // out: the code raised a CPU exception
   FAULT_INFO      Regs;        // out: captured CPU state when Faulted
+  BOOLEAN         Hwbp;        // in:  load the debug registers below for the run
+  UINT64          Dr[4];       // in:  DR0-DR3 breakpoint addresses
+  UINT64          Dr7;         // in:  DR7 control
+  UINT64          Dr6;         // out: DR6 status after the run
 } EXEC_CORE_OP;
 
 //
@@ -66,8 +70,32 @@ ExecCoreProc (
     return; // do not jump into arbitrary code without a net to catch a fault
   }
 
+  //
+  // Load hardware breakpoints on THIS core (debug registers are per-logical-processor)
+  // for the duration of the run. A triggered breakpoint raises #DB, caught by the
+  // sandbox like any fault. Clear DR6 first so a stale status is not misread.
+  //
+  if (Op->Hwbp) {
+    AsmWriteDr0 (Op->Dr[0]);
+    AsmWriteDr1 (Op->Dr[1]);
+    AsmWriteDr2 (Op->Dr[2]);
+    AsmWriteDr3 (Op->Dr[3]);
+    AsmWriteDr6 (0);
+    AsmWriteDr7 (Op->Dr7);
+  }
+
   Op->Faulted = (BOOLEAN)(FaultProtect (ExecProtected, Op->Ctx, &Fault) == EFI_DEVICE_ERROR);
   CopyMem (&Op->Regs, &Fault, sizeof (FAULT_INFO));
+
+  //
+  // Read which breakpoint fired, then disarm so the registers do not linger on this
+  // core and trip later, unrelated code.
+  //
+  if (Op->Hwbp) {
+    Op->Dr6 = AsmReadDr6 ();
+    AsmWriteDr7 (0);
+    AsmWriteDr6 (0);
+  }
 }
 
 EFI_STATUS
@@ -75,6 +103,7 @@ ExecRunOnCore (
   IN     UINT32        Core,
   IN OUT EXEC_CONTEXT  *Ctx,
   IN OUT EXEC_STEP     *Step       OPTIONAL,
+  IN OUT EXEC_HWBP     *Hwbp       OPTIONAL,
   IN     UINTN         TimeoutUs,
   OUT    BOOLEAN       *SandboxOk,
   OUT    BOOLEAN       *Faulted,
@@ -86,6 +115,15 @@ ExecRunOnCore (
 
   ZeroMem (&Op, sizeof (Op));
   Op.Ctx = Ctx;
+
+  if (Hwbp != NULL) {
+    Op.Hwbp  = TRUE;
+    Op.Dr[0] = Hwbp->Dr[0];
+    Op.Dr[1] = Hwbp->Dr[1];
+    Op.Dr[2] = Hwbp->Dr[2];
+    Op.Dr[3] = Hwbp->Dr[3];
+    Op.Dr7   = Hwbp->Dr7;
+  }
 
   //
   // Trace single-step: tell the trampoline to set RFLAGS.TF (EXEC_FLAG_STEP) and arm
@@ -102,6 +140,10 @@ ExecRunOnCore (
 
   if (Step != NULL) {
     Step->Records = FaultStepEndTrace ();
+  }
+
+  if (Hwbp != NULL) {
+    Hwbp->Dr6 = Op.Dr6;
   }
 
   if (EFI_ERROR (Status)) {

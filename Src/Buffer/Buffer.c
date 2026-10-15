@@ -152,3 +152,28 @@ BufferGet (
 
   return EFI_SUCCESS;
 }
+
+EFI_STATUS
+BufferContents (
+  IN  UINTN        Index,
+  OUT CONST UINT8  **Data,
+  OUT UINT32       *Received
+  )
+{
+  BUFFER  *B;
+
+  if (Index >= BUFFER_COUNT) {
+    return EFI_NOT_FOUND;
+  }
+
+  B = &mBuffers[Index];
+  if (Data != NULL) {
+    *Data = B->Data;
+  }
+
+  if (Received != NULL) {
+    *Received = B->Received;
+  }
+
+  return EFI_SUCCESS;
+}

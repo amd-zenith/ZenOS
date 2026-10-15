@@ -166,12 +166,36 @@ Response `data`:
 |      7 | 4    | `crc32`   | CRC32 when ready, else 0, little-endian.                          |
 |     11 | 8    | `address` | Buffer device/physical address, little-endian (0 if unallocated). |
 
-### 3.8 READMSR (`type` = 0x0007)
+### 3.8 BUFREAD (`type` = 0x0007)
+
+Read back a buffer's stored contents. Returns up to `len` bytes from `offset`,
+clamped to what is stored and to one frame, so a large read is done over several
+requests (loop until the returned `len` is 0). `offset` past the stored length is a
+bad parameter. Errors: 0x0007 buffer index out of range, 0x0003 `offset` past the
+stored length.
+
+Request `data`:
+
+| Offset | Size | Field    | Description                     |
+| -----: | ---- | -------- | ------------------------------- |
+|      0 | 2    | `buffer` | Buffer index, little-endian.    |
+|      2 | 4    | `offset` | Start offset, little-endian.    |
+|      6 | 4    | `len`    | Bytes requested, little-endian. |
+
+Response `data`:
+
+| Offset | Size  | Field    | Description                                    |
+| -----: | ----- | -------- | ---------------------------------------------- |
+|      0 | 2     | `buffer` | Buffer index, little-endian.                   |
+|      2 | 4     | `len`    | Bytes returned, little-endian (<= requested).  |
+|      6 | `len` | `data`   | The buffer bytes starting at `offset`.         |
+
+### 3.9 READMSR (`type` = 0x0008)
 
 Read a Model-Specific Register on a chosen core (`core` is a processor number from MPINFO).
 It runs under the fault sandbox:
-  - A faulting read replies with ERROR code 0x0003
-  - An invalid/unreachable core replies with 0x0005
+  - A faulting read replies with ERROR code 0x0004
+  - An invalid/unreachable core replies with 0x0006
 
 Request `data`:
 
@@ -186,7 +210,7 @@ Response `data`:
 | -----: | ---- | ------- | -------------------------------------------- |
 |      0 | 8    | `value` | MSR value (EDX:EAX), unsigned little-endian. |
 
-### 3.9 WRITEMSR (`type` = 0x0008)
+### 3.10 WRITEMSR (`type` = 0x0009)
 
 Write a Model-Specific Register on a chosen core (`core` is a processor number from MPINFO).
 It runs under the fault sandbox:
@@ -202,4 +226,4 @@ Request `data`:
 |      4 | 4    | `index` | MSR index (ECX), unsigned little-endian.          |
 |      8 | 8    | `value` | Value to write (EDX:EAX), unsigned little-endian. |
 
-Response `data` is empty (`type` = 0x0008 with no payload).
+Response `data` is empty (`type` = 0x0009 with no payload).

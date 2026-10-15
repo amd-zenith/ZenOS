@@ -27,8 +27,9 @@
 #define ZMP_MSG_CPUID      0x0004  // host -> device: report CPU identity
 #define ZMP_MSG_BUFUPLOAD  0x0005  // host -> device: store a blob into a device buffer
 #define ZMP_MSG_BUFINFO    0x0006  // host -> device: report a device buffer's state
-#define ZMP_MSG_READMSR    0x0007  // host -> device: read an MSR on a core
-#define ZMP_MSG_WRITEMSR   0x0008  // host -> device: write an MSR on a core
+#define ZMP_MSG_BUFREAD    0x0007  // host -> device: read a device buffer's contents
+#define ZMP_MSG_READMSR    0x0008  // host -> device: read an MSR on a core
+#define ZMP_MSG_WRITEMSR   0x0009  // host -> device: write an MSR on a core
 
 //
 // ERROR codes (the data of an ERROR message, u16 little-endian).
@@ -592,6 +593,81 @@ HandleBufInfo (
 }
 
 //
+// BUFREAD: request [type][u16 buffer][u32 offset][u32 len]; response
+// [type][u16 buffer][u32 len][data], all LE. Returns up to `len` bytes of the
+// buffer's stored contents from `offset`, clamped to what is stored and to one
+// frame; `offset` past the stored length is a bad parameter.
+//
+#define ZMP_BUFREAD_HDR  (ZMP_MSG_TYPE_SIZE + sizeof (UINT16) + 2 * sizeof (UINT32))
+
+STATIC
+EFI_STATUS
+HandleBufRead (
+  IN  CONST UINT8  *InFrame,
+  IN  UINTN        InLen,
+  OUT UINT8        *OutFrame,
+  IN  UINTN        OutCapacity,
+  OUT UINTN        *OutLen
+  )
+{
+  EFI_STATUS   Status;
+  UINT16       Index;
+  UINT32       Offset;
+  UINT32       Len;
+  UINT32       Received;
+  UINT32       MaxLen;
+  CONST UINT8  *Data;
+  UINTN        Pos;
+
+  if (InLen < ZMP_BUFREAD_HDR) {
+    ConsolePrint (L"ZMP: BUFREAD bad parameters\n");
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_PARAM);
+  }
+
+  Index  = (UINT16)(InFrame[ZMP_MSG_TYPE_SIZE] | ((UINT16)InFrame[ZMP_MSG_TYPE_SIZE + 1] << 8));
+  Offset = ReadU32LE (InFrame, ZMP_MSG_TYPE_SIZE + sizeof (UINT16));
+  Len    = ReadU32LE (InFrame, ZMP_MSG_TYPE_SIZE + sizeof (UINT16) + sizeof (UINT32));
+
+  Status = BufferContents (Index, &Data, &Received);
+  if (EFI_ERROR (Status)) {
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_BUFFER);
+  }
+
+  ConsolePrint (L"ZMP: BUFREAD buf %u off %u len %u (have %u)\n", Index, Offset, Len, Received);
+
+  if (Offset > Received) {
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_PARAM);
+  }
+
+  //
+  // Clamp to what is stored and to what fits in one response frame.
+  //
+  if (Len > Received - Offset) {
+    Len = Received - Offset;
+  }
+
+  MaxLen = (UINT32)(OutCapacity - (ZMP_MSG_TYPE_SIZE + sizeof (UINT16) + sizeof (UINT32)));
+  if (Len > MaxLen) {
+    Len = MaxLen;
+  }
+
+  Pos             = 0;
+  OutFrame[Pos++] = (UINT8)(ZMP_MSG_BUFREAD & 0xFF);
+  OutFrame[Pos++] = (UINT8)(ZMP_MSG_BUFREAD >> 8);
+  OutFrame[Pos++] = (UINT8)(Index & 0xFF);
+  OutFrame[Pos++] = (UINT8)(Index >> 8);
+  CopyMem (OutFrame + Pos, &Len, sizeof (UINT32));
+  Pos += sizeof (UINT32);
+  if ((Len > 0) && (Data != NULL)) {
+    CopyMem (OutFrame + Pos, Data + Offset, Len);
+    Pos += Len;
+  }
+
+  *OutLen = Pos;
+  return EFI_SUCCESS;
+}
+
+//
 // MPINFO: request empty; response [type][u32 count][u32 bsp_index] followed by
 // `count` per-core records (all little-endian):
 //   [u64 apic_id][u32 flags][u32 package][u32 core][u32 thread]   (24 bytes each)
@@ -701,6 +777,9 @@ ZmpDispatch (
 
     case ZMP_MSG_BUFINFO:
       return HandleBufInfo (InFrame, InLen, OutFrame, OutCapacity, OutLen);
+
+    case ZMP_MSG_BUFREAD:
+      return HandleBufRead (InFrame, InLen, OutFrame, OutCapacity, OutLen);
 
     case ZMP_MSG_READMSR:
       return HandleReadMsr (InFrame, InLen, OutFrame, OutCapacity, OutLen);

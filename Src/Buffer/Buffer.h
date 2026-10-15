@@ -77,4 +77,19 @@ BufferGet (
   OUT UINTN        *Len
   );
 
+/**
+  Borrow a buffer's stored bytes regardless of completion (for reading back, incl.
+  a partially filled buffer). *Data is the buffer base (NULL if never allocated) and
+  *Received is how many bytes are stored. The pointer is valid until the next upload.
+
+  @retval EFI_SUCCESS    *Data/*Received set.
+  @retval EFI_NOT_FOUND  Index is out of range.
+**/
+EFI_STATUS
+BufferContents (
+  IN  UINTN        Index,
+  OUT CONST UINT8  **Data,
+  OUT UINT32       *Received
+  );
+
 #endif // ZENOS_BUFFER_H_

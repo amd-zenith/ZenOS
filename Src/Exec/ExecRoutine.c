@@ -63,9 +63,14 @@ RoutineWriteMsr (
 }
 
 STATIC CONST EXEC_ROUTINE  mRoutines[] = {
-  { EXEC_ROUTINE_TIMESTAMP, RoutineTimestamp },
-  { EXEC_ROUTINE_READ_MSR,  RoutineReadMsr   },
-  { EXEC_ROUTINE_WRITE_MSR, RoutineWriteMsr  },
+  { EXEC_ROUTINE_TIMESTAMP,     RoutineTimestamp },
+  { EXEC_ROUTINE_READ_MSR,      RoutineReadMsr   },
+  { EXEC_ROUTINE_WRITE_MSR,     RoutineWriteMsr  },
+  { EXEC_ROUTINE_IBS_SUPPORTED, IbsSupported     },  // IBS routines defined in ExecIbs.c
+  { EXEC_ROUTINE_IBS_CLEAR,     IbsClear         },
+  { EXEC_ROUTINE_IBS_SET_OFFSET, IbsSetOffset    },
+  { EXEC_ROUTINE_IBS_START,     IbsStart         },
+  { EXEC_ROUTINE_IBS_STORE,     IbsStore         },
 };
 
 VOID *

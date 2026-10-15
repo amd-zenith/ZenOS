@@ -63,6 +63,26 @@ typedef struct {
 #define EXEC_ROUTINE_WRITE_MSR  0x0003   // (index, value) -> 0
 
 //
+// Instruction-Based Sampling (IBS) routines (0x01xx). These let uploaded code sample a
+// micro-op precisely: clear, target an op offset, start, run the op(s) under test, then
+// store the captured IBS registers. The key signal for microcode RE is IbsOpMicrocode
+// (the sampled op came from microcode). AMD only; IBS_SUPPORTED reports availability.
+// See ExecIbs.c and Doc/zmp.md for the stored event layout.
+//
+#define EXEC_ROUTINE_IBS_SUPPORTED   0x0100   // () -> 1 if IBS is available, else 0
+#define EXEC_ROUTINE_IBS_CLEAR       0x0101   // () -> 0   disable + invalidate + mask LVT
+#define EXEC_ROUTINE_IBS_SET_OFFSET  0x0102   // (offset) -> 0   target the op `offset` ops in
+#define EXEC_ROUTINE_IBS_START       0x0103   // () -> 0   enable op sampling
+#define EXEC_ROUTINE_IBS_STORE       0x0104   // (dest) -> bytes written (0 if no valid sample)
+
+//
+// One stored IBS sample: 7 raw 64-bit MSRs written to the destination by IBS_STORE,
+// in this order: IBS_OP_CTL, IBS_OP_RIP, IBS_OP_DATA, IBS_OP_DATA2, IBS_OP_DATA3,
+// IBS_DC_LIN_ADDR, IBS_DC_PHYS_ADDR. The host decodes the bit fields.
+//
+#define EXEC_IBS_EVENT_SIZE  (7 * sizeof (UINT64))
+
+//
 // A device routine: id plus its handler. Handlers take the exec-context and up to two
 // 64-bit arguments and return a 64-bit result, all MS x64 (EFIAPI).
 //
@@ -101,6 +121,16 @@ ExecRoutineInvoke (
   IN UINT64        Arg1,
   IN UINT64        Arg2
   );
+
+//
+// IBS routine handlers (defined in ExecIbs.c, registered in ExecRoutine.c). Each is an
+// EXEC_ROUTINE_FN; see the EXEC_ROUTINE_IBS_* ids above for arguments and results.
+//
+VOID *EFIAPI IbsSupported (IN EXEC_CONTEXT *Ctx, IN UINT64 Arg1, IN UINT64 Arg2);
+VOID *EFIAPI IbsClear (IN EXEC_CONTEXT *Ctx, IN UINT64 Arg1, IN UINT64 Arg2);
+VOID *EFIAPI IbsSetOffset (IN EXEC_CONTEXT *Ctx, IN UINT64 Offset, IN UINT64 Arg2);
+VOID *EFIAPI IbsStart (IN EXEC_CONTEXT *Ctx, IN UINT64 Arg1, IN UINT64 Arg2);
+VOID *EFIAPI IbsStore (IN EXEC_CONTEXT *Ctx, IN UINT64 Dest, IN UINT64 Arg2);
 
 //
 // Trace single-step descriptor for ExecRunOnCore. When passed, the code is run one

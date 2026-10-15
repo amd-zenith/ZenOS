@@ -31,6 +31,7 @@
   Src/Exec/ExecTrampoline.nasm
   Src/Exec/ExecRoutine.c
   Src/Exec/ExecRoutineGate.nasm
+  Src/Exec/ExecIbs.c
   Src/Firmware/Firmware.c
   Src/Firmware/Firmware.h
   Src/Net/Net.c

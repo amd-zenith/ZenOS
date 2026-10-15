@@ -313,6 +313,19 @@ faults (e.g. a bad MSR index) aborts the whole run and is reported like any othe
 Routine ids: `0x0001` timestamp `() -> rdtsc`, `0x0002` read MSR `(index) -> value`,
 `0x0003` write MSR `(index, value) -> 0`.
 
+**IBS routines (AMD Instruction-Based Sampling).** Routines `0x01xx` let the code sample a
+micro-op precisely, the instrument for microcode reverse engineering: `0x0100`
+IBS_SUPPORTED `() -> 1 if available else 0`, `0x0101` IBS_CLEAR `() -> 0` (disable,
+invalidate, mask the IBS interrupt), `0x0102` IBS_SET_OFFSET `(offset) -> 0` (target the
+op about `offset` dispatched ops after start), `0x0103` IBS_START `() -> 0` (enable op
+sampling), `0x0104` IBS_STORE `(dest) -> bytes written` (if a sample is valid, write it
+to `dest` and return its size, else return 0). The typical flow is clear, set-offset,
+start, run the op(s) under test, then store. A stored sample is 7 raw little-endian 64-bit
+MSRs: IBS_OP_CTL, IBS_OP_RIP, IBS_OP_DATA, IBS_OP_DATA2, IBS_OP_DATA3, IBS_DC_LIN_ADDR,
+IBS_DC_PHYS_ADDR; the host decodes the fields (notably IbsOpVal, IbsOpMicrocode, and the
+load/store detail). Op targeting is inherently approximate, so a real experiment runs the
+sequence in a loop and adjusts the offset.
+
 `out_buf` is cleared before the run and marked fully readable, so the output is read
 back afterwards with BUFREAD, including any partial writes if the run faulted. It
 must be a different buffer from `code_buf`.

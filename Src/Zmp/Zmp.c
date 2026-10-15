@@ -33,6 +33,9 @@
 #define ZMP_MSG_WRITEMSR   0x0009  // host -> device: write an MSR on a core
 #define ZMP_MSG_GETREGS    0x000A  // host -> device: report a core's last-fault registers
 #define ZMP_MSG_EXECUTECODE 0x000B // host -> device: run a code buffer on a core
+#define ZMP_MSG_STEPSTART  0x000C  // host -> device: begin an interactive single-step session
+#define ZMP_MSG_STEPONE    0x000D  // host -> device: step a batch of instructions, then pause
+#define ZMP_MSG_STEPSTOP   0x000E  // host -> device: end the interactive single-step session
 
 //
 // ERROR codes (the data of an ERROR message, u16 little-endian).
@@ -364,6 +367,15 @@ RunMsrOnCore (
   EFI_STATUS  Status;
 
   *Ok = FALSE;
+
+  //
+  // The fault sandbox's recovery state is global and an interactive step session holds it
+  // (and an AP); refuse other sandboxed operations until the session ends.
+  //
+  if (ExecStepActive ()) {
+    ConsolePrint (L"ZMP:   busy (step session active)\n");
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_UNAVAILABLE);
+  }
 
   Status = MpRunOnCore (Core, MsrCoreProc, Op, ZMP_MSR_CORE_TIMEOUT_US);
   if (EFI_ERROR (Status)) {
@@ -961,6 +973,15 @@ HandleExecCode (
     return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_PARAM);
   }
 
+  //
+  // An interactive step session holds the (global) fault sandbox and an AP; refuse a
+  // separate sandboxed run until it ends.
+  //
+  if (ExecStepActive ()) {
+    ConsolePrint (L"ZMP: EXECUTECODE busy (step session active)\n");
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_UNAVAILABLE);
+  }
+
   Core    = ReadU32LE (InFrame, ZMP_MSG_TYPE_SIZE);
   CodeBuf = (UINT16)(InFrame[ZMP_MSG_TYPE_SIZE + 4] | ((UINT16)InFrame[ZMP_MSG_TYPE_SIZE + 5] << 8));
   OutBuf  = (UINT16)(InFrame[ZMP_MSG_TYPE_SIZE + 6] | ((UINT16)InFrame[ZMP_MSG_TYPE_SIZE + 7] << 8));
@@ -1105,6 +1126,180 @@ HandleExecCode (
   return EFI_SUCCESS;
 }
 
+//
+// Interactive single-step (step 8). STEPSTART begins a session on an AP (paused at the
+// first instruction), STEPONE runs a batch of instructions and pauses again, STEPSTOP ends
+// it. STEPSTART/STEPONE reply with [u32 status][u64 steps][u64 ret][FAULT_INFO regs] (the
+// paused or final state); STEPSTOP replies with [u32 result] (0 = clean teardown).
+//
+#define ZMP_STEP_TIMEOUT  10000000   // 10 s wait for a pause / batch / teardown
+
+STATIC
+EFI_STATUS
+BuildStepResponse (
+  IN  UINT16  Type,
+  OUT UINT8   *OutFrame,
+  IN  UINTN   OutCapacity,
+  OUT UINTN   *OutLen
+  )
+{
+  CONST FAULT_STEP_SESSION  *S = ExecStepSession ();
+  UINT32                    Status32;
+  UINTN                     Pos;
+
+  if (OutCapacity < ZMP_MSG_TYPE_SIZE + sizeof (UINT32) + 2 * sizeof (UINT64) + sizeof (FAULT_INFO)) {
+    return EFI_BUFFER_TOO_SMALL;
+  }
+
+  Status32        = (UINT32)S->Status;
+  Pos             = 0;
+  OutFrame[Pos++] = (UINT8)(Type & 0xFF);
+  OutFrame[Pos++] = (UINT8)(Type >> 8);
+  CopyMem (OutFrame + Pos, &Status32, sizeof (UINT32));
+  Pos += sizeof (UINT32);
+  CopyMem (OutFrame + Pos, (VOID *)&S->Steps, sizeof (UINT64));
+  Pos += sizeof (UINT64);
+  CopyMem (OutFrame + Pos, (VOID *)&S->Ret, sizeof (UINT64));
+  Pos += sizeof (UINT64);
+  CopyMem (OutFrame + Pos, (VOID *)&S->Regs, sizeof (FAULT_INFO));
+  Pos += sizeof (FAULT_INFO);
+  *OutLen = Pos;
+  return EFI_SUCCESS;
+}
+
+STATIC
+EFI_STATUS
+HandleStepStart (
+  IN  CONST UINT8  *InFrame,
+  IN  UINTN        InLen,
+  OUT UINT8        *OutFrame,
+  IN  UINTN        OutCapacity,
+  OUT UINTN        *OutLen
+  )
+{
+  EFI_STATUS    Status;
+  UINT32        Core;
+  UINT16        CodeBuf;
+  UINT16        OutBuf;
+  UINT32        CodeReceived;
+  UINT32        OutCap;
+  UINT64        CodeAddr;
+  UINT64        OutAddr;
+  BUFFER_STATE  CodeState;
+
+  if (InLen < ZMP_MSG_TYPE_SIZE + sizeof (UINT32) + 2 * sizeof (UINT16)) {
+    ConsolePrint (L"ZMP: STEPSTART bad parameters\n");
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_PARAM);
+  }
+
+  if (ExecStepActive ()) {
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_UNAVAILABLE);
+  }
+
+  Core    = ReadU32LE (InFrame, ZMP_MSG_TYPE_SIZE);
+  CodeBuf = (UINT16)(InFrame[ZMP_MSG_TYPE_SIZE + 4] | ((UINT16)InFrame[ZMP_MSG_TYPE_SIZE + 5] << 8));
+  OutBuf  = (UINT16)(InFrame[ZMP_MSG_TYPE_SIZE + 6] | ((UINT16)InFrame[ZMP_MSG_TYPE_SIZE + 7] << 8));
+
+  if (CodeBuf == OutBuf) {
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_PARAM);
+  }
+
+  Status = BufferQuery (CodeBuf, &CodeState, &CodeReceived, NULL, NULL, &CodeAddr);
+  if (EFI_ERROR (Status)) {
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_BUFFER);
+  }
+
+  if ((CodeState != BufferReady) || (CodeReceived == 0) || (CodeAddr == 0)) {
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BUFFER_NOT_READY);
+  }
+
+  Status = BufferPrepareOutput (OutBuf, &OutAddr, &OutCap);
+  if (Status == EFI_NOT_FOUND) {
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_BUFFER);
+  }
+
+  if (EFI_ERROR (Status)) {
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_UNAVAILABLE);
+  }
+
+  ConsolePrint (L"ZMP: STEPSTART core %u code %u out %u\n", Core, (UINT32)CodeBuf, (UINT32)OutBuf);
+
+  Status = ExecStepStart (Core, CodeAddr, CodeReceived, OutAddr, OutCap, ZMP_STEP_TIMEOUT);
+  if (EFI_ERROR (Status)) {
+    if ((Status == EFI_INVALID_PARAMETER) || (Status == EFI_NOT_FOUND)) {
+      return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_CORE);
+    }
+
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_UNAVAILABLE);
+  }
+
+  if (ExecStepSession ()->Status == FAULT_STEP_STATUS_SANDBOX_FAIL) {
+    ExecStepStop (ZMP_STEP_TIMEOUT);
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_UNAVAILABLE);
+  }
+
+  return BuildStepResponse (ZMP_MSG_STEPSTART, OutFrame, OutCapacity, OutLen);
+}
+
+STATIC
+EFI_STATUS
+HandleStepOne (
+  IN  CONST UINT8  *InFrame,
+  IN  UINTN        InLen,
+  OUT UINT8        *OutFrame,
+  IN  UINTN        OutCapacity,
+  OUT UINTN        *OutLen
+  )
+{
+  EFI_STATUS  Status;
+  UINT64      Budget;
+
+  if (!ExecStepActive ()) {
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_UNAVAILABLE);
+  }
+
+  if (InLen < ZMP_MSG_TYPE_SIZE + sizeof (UINT64)) {
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_PARAM);
+  }
+
+  CopyMem (&Budget, InFrame + ZMP_MSG_TYPE_SIZE, sizeof (UINT64));
+
+  Status = ExecStepOnce (Budget, ZMP_STEP_TIMEOUT);
+  if (Status == EFI_TIMEOUT) {
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_UNAVAILABLE);
+  }
+
+  //
+  // EFI_SUCCESS (paused/finished) or EFI_NOT_READY (already finished): report the state.
+  //
+  return BuildStepResponse (ZMP_MSG_STEPONE, OutFrame, OutCapacity, OutLen);
+}
+
+STATIC
+EFI_STATUS
+HandleStepStop (
+  OUT UINT8  *OutFrame,
+  IN  UINTN  OutCapacity,
+  OUT UINTN  *OutLen
+  )
+{
+  EFI_STATUS  Status;
+  UINT32      Result;
+
+  Status = ExecStepStop (ZMP_STEP_TIMEOUT);
+  Result = EFI_ERROR (Status) ? 1 : 0;   // 1 = could not cleanly stop (AP wedged)
+
+  if (OutCapacity < ZMP_MSG_TYPE_SIZE + sizeof (UINT32)) {
+    return EFI_BUFFER_TOO_SMALL;
+  }
+
+  OutFrame[0] = (UINT8)(ZMP_MSG_STEPSTOP & 0xFF);
+  OutFrame[1] = (UINT8)(ZMP_MSG_STEPSTOP >> 8);
+  CopyMem (OutFrame + ZMP_MSG_TYPE_SIZE, &Result, sizeof (UINT32));
+  *OutLen = ZMP_MSG_TYPE_SIZE + sizeof (UINT32);
+  return EFI_SUCCESS;
+}
+
 EFI_STATUS
 ZmpDispatch (
   IN  CONST UINT8  *InFrame,
@@ -1168,6 +1363,15 @@ ZmpDispatch (
 
     case ZMP_MSG_EXECUTECODE:
       return HandleExecCode (InFrame, InLen, OutFrame, OutCapacity, OutLen);
+
+    case ZMP_MSG_STEPSTART:
+      return HandleStepStart (InFrame, InLen, OutFrame, OutCapacity, OutLen);
+
+    case ZMP_MSG_STEPONE:
+      return HandleStepOne (InFrame, InLen, OutFrame, OutCapacity, OutLen);
+
+    case ZMP_MSG_STEPSTOP:
+      return HandleStepStop (OutFrame, OutCapacity, OutLen);
 
     default:
       ConsolePrint (L"ZMP: unknown command 0x%04x\n", (UINT32)Type);

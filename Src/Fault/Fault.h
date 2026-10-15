@@ -179,6 +179,52 @@ FaultStepEndTrace (
   VOID
   );
 
+//
+// Interactive single-step session (step 8). Shared memory between the BSP (control
+// plane) and the AP that runs the stepped code: the BSP issues Cmd (with Budget for a
+// STEP) and reads Status/Regs/Steps/Ret; the AP's #DB handler drives Status and captures
+// Regs at each pause. Stepping is always via RFLAGS.TF (one #DB per instruction), so a
+// session is interruptible between batches. All volatile fields are polled across cores,
+// which relies on x86 store ordering plus the volatile qualifier.
+//
+typedef struct {
+  volatile UINT32    Cmd;      // BSP -> AP: FAULT_STEP_CMD_*
+  volatile INT64     Budget;   // instructions to run on the next STEP (set before Cmd)
+  volatile UINT32    Status;   // AP -> BSP: FAULT_STEP_STATUS_*
+  volatile UINT64    Steps;    // total instructions stepped
+  UINT64             CodeLo;   // stepping applies while RIP is in [CodeLo, CodeHi)
+  UINT64             CodeHi;
+  UINT64             Ret;      // code return value (filled by the Exec layer on DONE_RET)
+  FAULT_INFO         Regs;     // registers at the current pause (or at a fault)
+} FAULT_STEP_SESSION;
+
+#define FAULT_STEP_CMD_NONE  0
+#define FAULT_STEP_CMD_STEP  1   // run Budget instructions, then pause
+#define FAULT_STEP_CMD_STOP  2   // abort the session (unwind out)
+
+#define FAULT_STEP_STATUS_STARTING      0   // launched, not yet paused at entry
+#define FAULT_STEP_STATUS_RUNNING       1   // executing a batch
+#define FAULT_STEP_STATUS_PAUSED        2   // paused, Regs valid, awaiting a command
+#define FAULT_STEP_STATUS_DONE_RET      3   // the code returned (Ret valid)
+#define FAULT_STEP_STATUS_DONE_FAULT    4   // the code faulted (Regs = fault state)
+#define FAULT_STEP_STATUS_DONE_STOP     5   // aborted by STOP
+#define FAULT_STEP_STATUS_SANDBOX_FAIL  6   // the fault sandbox did not come up
+
+/**
+  Arm interactive single-stepping with the given session. Call on the core that will run
+  the code, before the stepped run; the run's trampoline sets RFLAGS.TF to begin, and the
+  handler drives the session. FaultInteractiveEnd disarms it.
+**/
+VOID
+FaultInteractiveBegin (
+  IN FAULT_STEP_SESSION  *Session
+  );
+
+VOID
+FaultInteractiveEnd (
+  VOID
+  );
+
 /**
   Short ASCII mnemonic for an exception vector, e.g. "#GP".
 **/

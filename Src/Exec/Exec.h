@@ -123,6 +123,44 @@ ExecRoutineInvoke (
   );
 
 //
+// Interactive single-step session (ExecStep.c). A session runs the code on an AP that
+// stays suspended between the control plane's requests: STEPSTART launches it (paused at
+// the first instruction), STEPONE runs a batch of instructions and pauses again, STEPSTOP
+// aborts and tears down. One session at a time; the paused/result state is read via
+// ExecStepSession(). All times are microseconds (0 = wait forever).
+//
+EFI_STATUS
+ExecStepStart (
+  IN UINT32  Core,
+  IN UINT64  CodeAddr,
+  IN UINT64  CodeLen,
+  IN UINT64  OutAddr,
+  IN UINT64  OutCap,
+  IN UINTN   WaitTimeoutUs
+  );
+
+EFI_STATUS
+ExecStepOnce (
+  IN UINT64  Budget,
+  IN UINTN   WaitTimeoutUs
+  );
+
+EFI_STATUS
+ExecStepStop (
+  IN UINTN  WaitTimeoutUs
+  );
+
+BOOLEAN
+ExecStepActive (
+  VOID
+  );
+
+CONST FAULT_STEP_SESSION *
+ExecStepSession (
+  VOID
+  );
+
+//
 // IBS routine handlers (defined in ExecIbs.c, registered in ExecRoutine.c). Each is an
 // EXEC_ROUTINE_FN; see the EXEC_ROUTINE_IBS_* ids above for arguments and results.
 //

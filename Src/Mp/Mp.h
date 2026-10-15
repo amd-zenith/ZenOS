@@ -84,4 +84,32 @@ MpRunOnCore (
   IN UINTN         TimeoutMicroseconds
   );
 
+/**
+  Start Proc(Context) on an AP without waiting for it to finish (non-blocking). The call
+  returns as soon as the AP has been started, leaving it running independently of the
+  control plane; this is how an interactive single-step session keeps a core suspended
+  across control-plane round-trips. The target must be an AP (not the BSP).
+
+  @param[in]   ProcessorNumber  Target processor (as indexed by MPINFO); must be an AP.
+  @param[in]   Proc             Function to run on that processor.
+  @param[in]   Context          Opaque argument passed to Proc.
+  @param[out]  Finished         Caller-owned, persistent flag set TRUE by MP services when
+                                Proc returns. Must outlive the AP (do not pass a stack var).
+  @param[out]  WaitEvent        The MP wait event; the caller closes it after the AP is
+                                finished (gBS->CloseEvent).
+
+  @retval EFI_SUCCESS            The AP was started.
+  @retval EFI_NOT_FOUND          MP services unavailable, or no such processor.
+  @retval EFI_INVALID_PARAMETER  Proc is NULL, or the processor is the BSP.
+  @retval other                  CreateEvent or StartupThisAP failed.
+**/
+EFI_STATUS
+MpStartApAsync (
+  IN  UINTN            ProcessorNumber,
+  IN  MP_CORE_PROC     Proc,
+  IN  VOID             *Context,
+  OUT volatile BOOLEAN *Finished,
+  OUT EFI_EVENT        *WaitEvent
+  );
+
 #endif // ZENOS_MP_H_

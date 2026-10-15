@@ -24,11 +24,14 @@ STATIC BOOLEAN                   mArmed = FALSE;
 //   Trace: while the trapped RIP is inside a code range, append a register record to
 //          a trace buffer; stop when RIP leaves the range, the buffer fills, or a real
 //          (non-#DB) fault occurs.
+//   Interactive: pause at each step and hand control to the BSP across ZMP requests,
+//          driven through a shared FAULT_STEP_SESSION (step 8).
 //
 typedef enum {
   FaultStepOff = 0,
   FaultStepCount,
-  FaultStepTrace
+  FaultStepTrace,
+  FaultStepInteractive
 } FAULT_STEP_MODE;
 
 STATIC volatile FAULT_STEP_MODE  mStepMode = FaultStepOff;
@@ -45,6 +48,9 @@ STATIC UINT8           *mTraceRec;         // record area (mTraceHdr + 8)
 STATIC UINTN           mTraceCap;          // record-area capacity in bytes
 STATIC UINTN           mTraceOff;          // next write offset in the record area
 STATIC volatile UINTN  mTraceNum;          // records written
+
+// Interactive mode (session owned by the Exec layer; handler drives it).
+STATIC FAULT_STEP_SESSION  *mIntSession = NULL;
 
 //
 // The trap flag bit in RFLAGS.
@@ -90,6 +96,46 @@ STATIC CONST EFI_EXCEPTION_TYPE  mVectors[] = {
   0, 1, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 16, 17, 19   // 1 = #DB (single-step), 3 = #BP (int3 breakpoint)
 };
 
+//
+// Copy the full register set from an exception context into a FAULT_INFO.
+//
+STATIC
+VOID
+FaultCapture (
+  OUT FAULT_INFO              *Info,
+  IN  EFI_SYSTEM_CONTEXT_X64  *Ctx,
+  IN  UINT64                  Vector
+  )
+{
+  Info->Captured  = 1;
+  Info->Vector    = Vector;
+  Info->ErrorCode = Ctx->ExceptionData;
+  Info->Rip       = Ctx->Rip;
+  Info->Rflags    = Ctx->Rflags;
+  Info->Rax       = Ctx->Rax;
+  Info->Rbx       = Ctx->Rbx;
+  Info->Rcx       = Ctx->Rcx;
+  Info->Rdx       = Ctx->Rdx;
+  Info->Rsi       = Ctx->Rsi;
+  Info->Rdi       = Ctx->Rdi;
+  Info->Rbp       = Ctx->Rbp;
+  Info->Rsp       = Ctx->Rsp;
+  Info->R8        = Ctx->R8;
+  Info->R9        = Ctx->R9;
+  Info->R10       = Ctx->R10;
+  Info->R11       = Ctx->R11;
+  Info->R12       = Ctx->R12;
+  Info->R13       = Ctx->R13;
+  Info->R14       = Ctx->R14;
+  Info->R15       = Ctx->R15;
+  Info->Cr0       = Ctx->Cr0;
+  Info->Cr2       = Ctx->Cr2;
+  Info->Cr3       = Ctx->Cr3;
+  Info->Cr4       = Ctx->Cr4;
+  Info->Cs        = Ctx->Cs;
+  Info->Ss        = Ctx->Ss;
+}
+
 STATIC
 VOID
 EFIAPI
@@ -116,71 +162,96 @@ FaultHandler (
       return;
     }
 
-    //
-    // Trace mode: record each step whose RIP is inside the code range. When RIP
-    // leaves the range (the code returned or jumped out) or the buffer is full, stop
-    // stepping so the rest runs normally.
-    //
-    if ((Ctx->Rip >= mTraceLo) && (Ctx->Rip < mTraceHi) &&
-        (mTraceOff + FAULT_TRACE_REC_SIZE <= mTraceCap))
-    {
-      UINT64  *Rec = (UINT64 *)(mTraceRec + mTraceOff);
+    if (mStepMode == FaultStepTrace) {
+      //
+      // Trace mode: record each step whose RIP is inside the code range. When RIP
+      // leaves the range (the code returned or jumped out) or the buffer is full, stop
+      // stepping so the rest runs normally.
+      //
+      if ((Ctx->Rip >= mTraceLo) && (Ctx->Rip < mTraceHi) &&
+          (mTraceOff + FAULT_TRACE_REC_SIZE <= mTraceCap))
+      {
+        UINT64  *Rec = (UINT64 *)(mTraceRec + mTraceOff);
 
-      Rec[0]  = Ctx->Rip;
-      Rec[1]  = Ctx->Rflags;
-      Rec[2]  = Ctx->Rax;
-      Rec[3]  = Ctx->Rbx;
-      Rec[4]  = Ctx->Rcx;
-      Rec[5]  = Ctx->Rdx;
-      Rec[6]  = Ctx->Rsi;
-      Rec[7]  = Ctx->Rdi;
-      Rec[8]  = Ctx->Rbp;
-      Rec[9]  = Ctx->Rsp;
-      Rec[10] = Ctx->R8;
-      Rec[11] = Ctx->R9;
-      Rec[12] = Ctx->R10;
-      Rec[13] = Ctx->R11;
-      Rec[14] = Ctx->R12;
-      Rec[15] = Ctx->R13;
-      Rec[16] = Ctx->R14;
-      Rec[17] = Ctx->R15;
+        Rec[0]  = Ctx->Rip;
+        Rec[1]  = Ctx->Rflags;
+        Rec[2]  = Ctx->Rax;
+        Rec[3]  = Ctx->Rbx;
+        Rec[4]  = Ctx->Rcx;
+        Rec[5]  = Ctx->Rdx;
+        Rec[6]  = Ctx->Rsi;
+        Rec[7]  = Ctx->Rdi;
+        Rec[8]  = Ctx->Rbp;
+        Rec[9]  = Ctx->Rsp;
+        Rec[10] = Ctx->R8;
+        Rec[11] = Ctx->R9;
+        Rec[12] = Ctx->R10;
+        Rec[13] = Ctx->R11;
+        Rec[14] = Ctx->R12;
+        Rec[15] = Ctx->R13;
+        Rec[16] = Ctx->R14;
+        Rec[17] = Ctx->R15;
 
-      mTraceOff += FAULT_TRACE_REC_SIZE;
-      mTraceNum++;
-    } else {
-      Ctx->Rflags &= ~(UINT64)FAULT_RFLAGS_TF;   // stop: left the code or buffer full
+        mTraceOff += FAULT_TRACE_REC_SIZE;
+        mTraceNum++;
+      } else {
+        Ctx->Rflags &= ~(UINT64)FAULT_RFLAGS_TF;   // stop: left the code or buffer full
+      }
+
+      return;
+    }
+
+    //
+    // Interactive mode: capture this step, and if RIP has left the code let it run out
+    // (clear TF; the AP proc reports DONE_RET). Otherwise consume one step of the batch
+    // budget; when the budget is spent, pause and hand control to the BSP, spin-waiting
+    // for the next command (STEP refills the budget, STOP unwinds the run).
+    //
+    if ((mStepMode == FaultStepInteractive) && (mIntSession != NULL)) {
+      FAULT_STEP_SESSION  *S = mIntSession;
+
+      FaultCapture (&S->Regs, Ctx, 1);   // 1 = #DB
+      S->Steps++;
+
+      if ((Ctx->Rip < S->CodeLo) || (Ctx->Rip >= S->CodeHi)) {
+        Ctx->Rflags &= ~(UINT64)FAULT_RFLAGS_TF;   // left the code -> let it return
+        return;
+      }
+
+      if (S->Budget > 0) {
+        S->Budget--;
+        if (S->Budget != 0) {
+          return;   // more of this batch to run (TF stays set)
+        }
+      }
+
+      //
+      // Batch complete: pause and wait for the BSP's next command.
+      //
+      S->Status = FAULT_STEP_STATUS_PAUSED;
+      for ( ; ;) {
+        UINT32  Cmd = S->Cmd;
+
+        if (Cmd == FAULT_STEP_CMD_STOP) {
+          S->Cmd    = FAULT_STEP_CMD_NONE;
+          S->Status = FAULT_STEP_STATUS_DONE_STOP;
+          mArmed    = FALSE;
+          LongJump (&mJump, 1);   // unwind out of the run
+        }
+
+        if (Cmd == FAULT_STEP_CMD_STEP) {
+          S->Cmd = FAULT_STEP_CMD_NONE;   // the BSP set Budget and Status=RUNNING already
+          return;                          // resume (TF stays set)
+        }
+
+        CpuPause ();
+      }
     }
 
     return;
   }
 
-  mFault.Captured  = 1;
-  mFault.Vector    = (UINT64)InterruptType;
-  mFault.ErrorCode = Ctx->ExceptionData;
-  mFault.Rip       = Ctx->Rip;
-  mFault.Rflags    = Ctx->Rflags;
-  mFault.Rax       = Ctx->Rax;
-  mFault.Rbx       = Ctx->Rbx;
-  mFault.Rcx       = Ctx->Rcx;
-  mFault.Rdx       = Ctx->Rdx;
-  mFault.Rsi       = Ctx->Rsi;
-  mFault.Rdi       = Ctx->Rdi;
-  mFault.Rbp       = Ctx->Rbp;
-  mFault.Rsp       = Ctx->Rsp;
-  mFault.R8        = Ctx->R8;
-  mFault.R9        = Ctx->R9;
-  mFault.R10       = Ctx->R10;
-  mFault.R11       = Ctx->R11;
-  mFault.R12       = Ctx->R12;
-  mFault.R13       = Ctx->R13;
-  mFault.R14       = Ctx->R14;
-  mFault.R15       = Ctx->R15;
-  mFault.Cr0       = Ctx->Cr0;
-  mFault.Cr2       = Ctx->Cr2;
-  mFault.Cr3       = Ctx->Cr3;
-  mFault.Cr4       = Ctx->Cr4;
-  mFault.Cs        = Ctx->Cs;
-  mFault.Ss        = Ctx->Ss;
+  FaultCapture (&mFault, Ctx, (UINT64)InterruptType);
 
   if (mArmed) {
     mArmed = FALSE;
@@ -471,6 +542,24 @@ FaultStepEndTrace (
   }
 
   return Count;
+}
+
+VOID
+FaultInteractiveBegin (
+  IN FAULT_STEP_SESSION  *Session
+  )
+{
+  mIntSession = Session;
+  mStepMode   = FaultStepInteractive;   // arm last; the trampoline sets TF to start
+}
+
+VOID
+FaultInteractiveEnd (
+  VOID
+  )
+{
+  mStepMode   = FaultStepOff;
+  mIntSession = NULL;
 }
 
 CONST CHAR8 *

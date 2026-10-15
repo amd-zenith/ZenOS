@@ -119,3 +119,64 @@ MpRunOnCore (
                 &Finished
                 );
 }
+
+EFI_STATUS
+MpStartApAsync (
+  IN  UINTN             ProcessorNumber,
+  IN  MP_CORE_PROC      Proc,
+  IN  VOID              *Context,
+  OUT volatile BOOLEAN  *Finished,
+  OUT EFI_EVENT         *WaitEvent
+  )
+{
+  EFI_STATUS                Status;
+  EFI_MP_SERVICES_PROTOCOL  *Mp;
+  UINTN                     Me;
+  EFI_EVENT                 Event;
+
+  if ((Proc == NULL) || (Finished == NULL) || (WaitEvent == NULL)) {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  Status = gBS->LocateProtocol (&gEfiMpServiceProtocolGuid, NULL, (VOID **)&Mp);
+  if (EFI_ERROR (Status)) {
+    return EFI_NOT_FOUND;
+  }
+
+  Status = Mp->WhoAmI (Mp, &Me);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+
+  if (ProcessorNumber == Me) {
+    return EFI_INVALID_PARAMETER;   // the BSP cannot run a detached AP procedure
+  }
+
+  //
+  // A non-blocking StartupThisAP needs a wait event; we poll *Finished and the session
+  // state instead of waiting on it, and the caller closes the event when done. Timeout 0
+  // (run forever) lets the AP stay suspended for the whole interactive session.
+  //
+  Status = gBS->CreateEvent (0, TPL_NOTIFY, NULL, NULL, &Event);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+
+  *Finished = FALSE;
+  Status    = Mp->StartupThisAP (
+                    Mp,
+                    (EFI_AP_PROCEDURE)Proc,
+                    ProcessorNumber,
+                    Event,
+                    0,
+                    Context,
+                    (BOOLEAN *)Finished
+                    );
+  if (EFI_ERROR (Status)) {
+    gBS->CloseEvent (Event);
+    return Status;
+  }
+
+  *WaitEvent = Event;
+  return EFI_SUCCESS;
+}

@@ -403,3 +403,65 @@ Response `data` (the register block is present only when `faulted` is 1):
 The `regs` block has the same 27-field layout as the GETREGS response after its
 leading `core` field (see 3.11). In STEP mode the trace length comes from the trace
 buffer header, so a successful STEP run uses the normal (non-faulted) response.
+
+### 3.13 STEPSTART (`type` = 0x000C)
+
+Begin an interactive single-step session: run the code in `code_buf` on `core` (which must
+be an application processor, not the BSP), paused at its first instruction. The core stays
+suspended holding its context across requests; step it with STEPONE and end it with
+STEPSTOP. Only one session exists at a time, and while it is active the other sandboxed
+commands (READMSR, WRITEMSR, EXECUTECODE, another STEPSTART) are refused with ERROR 0x0005,
+because the fault sandbox's recovery state is shared. The code is entered like EXECUTECODE
+(context pointer in RAX, routine gate available); it may write to `out_buf`, read back with
+BUFREAD. `out_buf` must differ from `code_buf`.
+
+Errors: 0x0007 bad `code_buf`/`out_buf`, 0x0008 `code_buf` not ready, 0x0003 bad parameter
+(e.g. `code_buf` == `out_buf`), 0x0006 invalid core or the BSP, 0x0005 a session is already
+active or the sandbox did not come up.
+
+Request `data`:
+
+| Offset | Size | Field      | Description                              |
+| -----: | ---- | ---------- | ---------------------------------------- |
+|      0 | 4    | `core`     | Target processor (an AP), little-endian. |
+|      4 | 2    | `code_buf` | Buffer holding the code, little-endian.  |
+|      6 | 2    | `out_buf`  | Output buffer (cleared), little-endian.  |
+
+Response `data` is the current session state:
+
+| Offset | Size | Field    | Description                                               |
+| -----: | ---- | -------- | --------------------------------------------------------- |
+|      0 | 4    | `status` | Session status (see below), little-endian.               |
+|      4 | 8    | `steps`  | Instructions stepped so far, little-endian.              |
+|     12 | 8    | `ret`    | Code return value once `status` is DONE_RET.             |
+|     20 | 216  | `regs`   | `FAULT_INFO` registers at the pause (or at a fault).     |
+
+`status` values: 0 starting, 1 running, 2 paused, 3 done-returned, 4 done-faulted, 5
+done-stopped, 6 sandbox-unavailable. After STEPSTART the status is normally paused.
+
+### 3.14 STEPONE (`type` = 0x000D)
+
+Run a batch of instructions on the paused session, then pause again. `budget` is the number
+of instructions to run (0 is treated as 1); stepping is always one instruction at a time, so
+a long batch is still interruptible by STEPSTOP between batches. If the code returns or
+faults within the batch, the status becomes DONE_RET / DONE_FAULT instead of paused.
+
+Requires an active session (else ERROR 0x0005).
+
+Request `data`:
+
+| Offset | Size | Field    | Description                                 |
+| -----: | ---- | -------- | ------------------------------------------- |
+|      0 | 8    | `budget` | Instructions to run this batch, little-endian. |
+
+Response `data` is the session state, same layout as STEPSTART.
+
+### 3.15 STEPSTOP (`type` = 0x000E)
+
+End the interactive session: abort the run if it is still going and reclaim the core. Always
+safe to call. Response `data` is a u32 `result`: 0 on a clean teardown, nonzero if the core
+could not be reclaimed (a hung instruction; recover with an out-of-band power cycle).
+
+| Offset | Size | Field    | Description                           |
+| -----: | ---- | -------- | ------------------------------------- |
+|      0 | 4    | `result` | 0 = stopped cleanly, else nonzero.    |

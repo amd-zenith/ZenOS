@@ -144,3 +144,29 @@ Request `data`:
 |      8 | 8    | `value` | Value to write (EDX:EAX), unsigned little-endian. |
 
 Response `data` is empty (`type` = 0x0006 with no payload).
+
+### 3.8 APPLYUCODE (`type` = 0x0007)
+
+Apply an AMD microcode patch on a chosen core (`core` is a processor number from
+MPINFO §3.4). The device copies the blob into a page-aligned buffer and, on the
+target core under the fault sandbox, writes its address to the AMD patch-loader MSR
+and reads the patch level (`RDMSR 0x8B`) before and after. The CPU validates the
+patch itself; a non-matching or rejected patch leaves the level unchanged
+(`new_rev == old_rev`) without faulting. The patch must fit in one frame (§2).
+
+Errors: 0x0005 invalid/unreachable core, 0x0003 the load faulted, 0x0004 the
+sandbox could not be armed on that core, 0x0002 the request carried no patch bytes.
+
+Request `data`:
+
+| Offset | Size | Field   | Description                              |
+| -----: | ------ | ------- | ---------------------------------------- |
+|      0 | 4      | `core`  | Target processor number, little-endian.  |
+|      4 | *rest* | `patch` | Raw AMD microcode patch blob (header + data). |
+
+Response `data`:
+
+| Offset | Size | Field     | Description                                     |
+| -----: | ---- | --------- | ----------------------------------------------- |
+|      0 | 8    | `old_rev` | Patch level before the load, little-endian.     |
+|      8 | 8    | `new_rev` | Patch level after the load, little-endian.      |

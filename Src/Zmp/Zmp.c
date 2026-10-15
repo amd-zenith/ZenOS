@@ -11,6 +11,7 @@
 #include "Console/Console.h"
 #include "Fault/Fault.h"
 #include "Mp/Mp.h"
+#include "Ucode/Ucode.h"
 
 #define ZMP_MSG_TYPE_SIZE  2       // u16 little-endian message type
 
@@ -22,8 +23,9 @@
 #define ZMP_MSG_OSINFO    0x0002   // host -> device: report ZenOS information
 #define ZMP_MSG_MPINFO    0x0003   // host -> device: report the processor topology
 #define ZMP_MSG_CPUID     0x0004   // host -> device: report CPU identity
-#define ZMP_MSG_READMSR   0x0005   // host -> device: read an MSR on the current core
-#define ZMP_MSG_WRITEMSR  0x0006   // host -> device: write an MSR on the current core
+#define ZMP_MSG_READMSR    0x0005  // host -> device: read an MSR on a core
+#define ZMP_MSG_WRITEMSR   0x0006  // host -> device: write an MSR on a core
+#define ZMP_MSG_APPLYUCODE 0x0007  // host -> device: apply a microcode patch on a core
 
 //
 // ERROR codes (the data of an ERROR message, u16 little-endian).
@@ -450,6 +452,72 @@ HandleWriteMsr (
 }
 
 //
+// APPLYUCODE: request [type][u32 core][patch bytes]; response
+// [type][u64 old_rev][u64 new_rev] (patch level before/after, read on the core).
+//
+STATIC
+EFI_STATUS
+HandleApplyUcode (
+  IN  CONST UINT8  *InFrame,
+  IN  UINTN        InLen,
+  OUT UINT8        *OutFrame,
+  IN  UINTN        OutCapacity,
+  OUT UINTN        *OutLen
+  )
+{
+  UCODE_RESULT  Res;
+  CONST UINT8   *Patch;
+  UINTN         PatchLen;
+  UINT32        Core;
+  EFI_STATUS    Status;
+
+  if (InLen <= ZMP_MSG_TYPE_SIZE + sizeof (UINT32)) {
+    ConsolePrint (L"ZMP: APPLYUCODE bad request\n");
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_REQUEST);
+  }
+
+  Core     = ReadU32LE (InFrame, ZMP_MSG_TYPE_SIZE);
+  Patch    = InFrame + ZMP_MSG_TYPE_SIZE + sizeof (UINT32);
+  PatchLen = InLen - ZMP_MSG_TYPE_SIZE - sizeof (UINT32);
+  ConsolePrint (L"ZMP: APPLYUCODE core %u (%u bytes)\n", Core, (UINT32)PatchLen);
+
+  Status = UcodeApply (Core, Patch, PatchLen, &Res);
+  if (EFI_ERROR (Status)) {
+    if (Status == EFI_BAD_BUFFER_SIZE) {
+      return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_REQUEST);
+    }
+    if (Status == EFI_OUT_OF_RESOURCES) {
+      return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_UNAVAILABLE);
+    }
+    ConsolePrint (L"ZMP:   core %u unreachable (%r)\n", Core, Status);
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_CORE);
+  }
+
+  if (!Res.SandboxOk) {
+    ConsolePrint (L"ZMP:   fault sandbox unavailable on core %u\n", Core);
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_UNAVAILABLE);
+  }
+
+  if (Res.Faulted) {
+    ConsolePrint (L"ZMP:   faulted (%a)\n", FaultName (Res.Vector));
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_MSR_FAULT);
+  }
+
+  ConsolePrint (L"ZMP:   patch level 0x%lx -> 0x%lx\n", Res.OldRev, Res.NewRev);
+
+  if (OutCapacity < ZMP_MSG_TYPE_SIZE + 2 * sizeof (UINT64)) {
+    return EFI_BUFFER_TOO_SMALL;
+  }
+
+  OutFrame[0] = (UINT8)(ZMP_MSG_APPLYUCODE & 0xFF);
+  OutFrame[1] = (UINT8)(ZMP_MSG_APPLYUCODE >> 8);
+  CopyMem (OutFrame + ZMP_MSG_TYPE_SIZE, &Res.OldRev, sizeof (UINT64));
+  CopyMem (OutFrame + ZMP_MSG_TYPE_SIZE + sizeof (UINT64), &Res.NewRev, sizeof (UINT64));
+  *OutLen = ZMP_MSG_TYPE_SIZE + 2 * sizeof (UINT64);
+  return EFI_SUCCESS;
+}
+
+//
 // MPINFO: request empty; response [type][u32 count][u32 bsp_index] followed by
 // `count` per-core records (all little-endian):
 //   [u64 apic_id][u32 flags][u32 package][u32 core][u32 thread]   (24 bytes each)
@@ -559,6 +627,9 @@ ZmpDispatch (
 
     case ZMP_MSG_WRITEMSR:
       return HandleWriteMsr (InFrame, InLen, OutFrame, OutCapacity, OutLen);
+
+    case ZMP_MSG_APPLYUCODE:
+      return HandleApplyUcode (InFrame, InLen, OutFrame, OutCapacity, OutLen);
 
     default:
       ConsolePrint (L"ZMP: unknown command 0x%04x\n", (UINT32)Type);

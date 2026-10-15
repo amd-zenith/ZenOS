@@ -23,6 +23,7 @@ jobs:
         run: |
           git -C edk2 submodule update --init \
             BaseTools/Source/C/BrotliCompress/brotli \
+            MdeModulePkg/Library/BrotliCustomDecompressLib/brotli \
             MdePkg/Library/MipiSysTLib/mipisyst
 
       - name: Install build dependencies

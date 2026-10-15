@@ -13,8 +13,8 @@ This is a minimal UEFI application (OS) that can be booted on an AMD machine and
 
 The following documentation sections may help you understand the different components of this OS:
 
-|      Section       | Description                                                          |
-| :----------------: | -------------------------------------------------------------------- |
+|      Section      | Description                                                          |
+| :---------------: | -------------------------------------------------------------------- |
 | [ZMP](Doc/zmp.md) | ZenOS Message Protocol. Used to control ZenOS from a remote machine. |
 
 
@@ -42,7 +42,9 @@ Clone ZenOS and initialize the bare minimum needed submodules.
 git clone https://github.com/antoniovazquezblanco/ZenOS.git
 cd ZenOS/
 git submodule update --init edk2
-git -C edk2 submodule update --init BaseTools/Source/C/BrotliCompress/brotli MdePkg/Library/MipiSysTLib/mipisyst
+git -C edk2 submodule update --init BaseTools/Source/C/BrotliCompress/brotli
+git -C edk2 submodule update --init MdeModulePkg/Library/BrotliCustomDecompressLib/brotli
+git -C edk2 submodule update --init MdePkg/Library/MipiSysTLib/mipisyst
 ```
 
 

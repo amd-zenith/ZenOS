@@ -16,14 +16,35 @@ STATIC FAULT_INFO                mFault;
 STATIC BOOLEAN                   mArmed = FALSE;
 
 //
-// Single-step state (see FaultStepSelfTest). While mStepActive, a #DB is treated as
-// a single-step trap: counted and resumed (handler return -> iretq) rather than
-// unwound, until mStepCount reaches mStepLimit, at which point the saved RFLAGS.TF
-// is cleared so execution continues normally.
+// Single-step (#DB) mode. A #DB is normally a real fault (unwound like any other),
+// but while a step mode is armed it is a single-step trap: the handler records it
+// and RESUMES (handler return -> iretq), leaving the saved RFLAGS.TF set so the next
+// instruction traps too, until a stop condition clears TF and execution continues.
+//   Count: count traps up to a limit, then stop (the FaultStepSelfTest resume probe).
+//   Trace: while the trapped RIP is inside a code range, append a register record to
+//          a trace buffer; stop when RIP leaves the range, the buffer fills, or a real
+//          (non-#DB) fault occurs.
 //
-STATIC volatile BOOLEAN  mStepActive = FALSE;
-STATIC volatile UINTN    mStepCount  = 0;
-STATIC UINTN             mStepLimit  = 0;
+typedef enum {
+  FaultStepOff = 0,
+  FaultStepCount,
+  FaultStepTrace
+} FAULT_STEP_MODE;
+
+STATIC volatile FAULT_STEP_MODE  mStepMode = FaultStepOff;
+
+// Count mode.
+STATIC volatile UINTN  mStepCount = 0;
+STATIC UINTN           mStepLimit = 0;
+
+// Trace mode.
+STATIC UINT64          mTraceLo;           // code range [mTraceLo, mTraceHi)
+STATIC UINT64          mTraceHi;
+STATIC UINT8           *mTraceHdr;         // trace buffer base (8-byte header)
+STATIC UINT8           *mTraceRec;         // record area (mTraceHdr + 8)
+STATIC UINTN           mTraceCap;          // record-area capacity in bytes
+STATIC UINTN           mTraceOff;          // next write offset in the record area
+STATIC volatile UINTN  mTraceNum;          // records written
 
 //
 // The trap flag bit in RFLAGS.
@@ -35,6 +56,13 @@ STATIC UINTN             mStepLimit  = 0;
 // below the NOP sled length in FaultStep.nasm so stepping always stops inside it.
 //
 #define FAULT_STEP_LIMIT  8
+
+//
+// One trace record: 18 UINT64 fields in this fixed order (kept in sync with the host
+// client's trace parser): Rip, Rflags, then the 16 GPRs Rax..R15.
+//
+#define FAULT_TRACE_FIELDS  18
+#define FAULT_TRACE_REC_SIZE  (FAULT_TRACE_FIELDS * sizeof (UINT64))
 
 //
 // Vector 1 (#DB) single-step helper, defined in FaultStep.nasm.
@@ -59,7 +87,7 @@ STATIC IA32_IDT_GATE_DESCRIPTOR  mIdtBackup[256];
 // excluded: they run on special stacks and are not safe to unwind from.
 //
 STATIC CONST EFI_EXCEPTION_TYPE  mVectors[] = {
-  0, 1, 4, 5, 6, 7, 10, 11, 12, 13, 14, 16, 17, 19   // 1 = #DB (single-step)
+  0, 1, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 16, 17, 19   // 1 = #DB (single-step), 3 = #BP (int3 breakpoint)
 };
 
 STATIC
@@ -73,16 +101,54 @@ FaultHandler (
   EFI_SYSTEM_CONTEXT_X64  *Ctx = SystemContext.SystemContextX64;
 
   //
-  // Single-step trap (#DB) in step mode: count it and resume. Leave the saved
-  // RFLAGS.TF set so the next instruction traps too; once the step limit is hit,
-  // clear TF so execution continues normally. Returning from the handler lets the
-  // EDK2 exception stub iretq back into the stepped code -- the resume path, which
-  // is distinct from the LongJump-out recovery used for real faults below.
+  // Single-step trap (#DB) while a step mode is armed: handle it and RESUME (return
+  // from the handler -> the EDK2 stub does iretq back into the stepped code). Leave
+  // the saved RFLAGS.TF set to keep stepping; clear it to stop. This resume path is
+  // distinct from the LongJump-out recovery used for real faults below.
   //
-  if ((InterruptType == 1) && mStepActive) {   // 1 = #DB
-    mStepCount++;
-    if (mStepCount >= mStepLimit) {
-      Ctx->Rflags &= ~(UINT64)FAULT_RFLAGS_TF;
+  if ((InterruptType == 1) && (mStepMode != FaultStepOff)) {   // 1 = #DB
+    if (mStepMode == FaultStepCount) {
+      mStepCount++;
+      if (mStepCount >= mStepLimit) {
+        Ctx->Rflags &= ~(UINT64)FAULT_RFLAGS_TF;
+      }
+
+      return;
+    }
+
+    //
+    // Trace mode: record each step whose RIP is inside the code range. When RIP
+    // leaves the range (the code returned or jumped out) or the buffer is full, stop
+    // stepping so the rest runs normally.
+    //
+    if ((Ctx->Rip >= mTraceLo) && (Ctx->Rip < mTraceHi) &&
+        (mTraceOff + FAULT_TRACE_REC_SIZE <= mTraceCap))
+    {
+      UINT64  *Rec = (UINT64 *)(mTraceRec + mTraceOff);
+
+      Rec[0]  = Ctx->Rip;
+      Rec[1]  = Ctx->Rflags;
+      Rec[2]  = Ctx->Rax;
+      Rec[3]  = Ctx->Rbx;
+      Rec[4]  = Ctx->Rcx;
+      Rec[5]  = Ctx->Rdx;
+      Rec[6]  = Ctx->Rsi;
+      Rec[7]  = Ctx->Rdi;
+      Rec[8]  = Ctx->Rbp;
+      Rec[9]  = Ctx->Rsp;
+      Rec[10] = Ctx->R8;
+      Rec[11] = Ctx->R9;
+      Rec[12] = Ctx->R10;
+      Rec[13] = Ctx->R11;
+      Rec[14] = Ctx->R12;
+      Rec[15] = Ctx->R13;
+      Rec[16] = Ctx->R14;
+      Rec[17] = Ctx->R15;
+
+      mTraceOff += FAULT_TRACE_REC_SIZE;
+      mTraceNum++;
+    } else {
+      Ctx->Rflags &= ~(UINT64)FAULT_RFLAGS_TF;   // stop: left the code or buffer full
     }
 
     return;
@@ -341,9 +407,9 @@ FaultStepSelfTest (
   // Run under the sandbox so a real exception during the test is still caught. A #DB
   // is handled by the step path (count + resume); any other fault unwinds as usual.
   //
-  mStepActive = TRUE;
-  Status      = FaultProtect (FaultStepProtected, NULL, NULL);
-  mStepActive = FALSE;
+  mStepMode = FaultStepCount;
+  Status    = FaultProtect (FaultStepProtected, NULL, NULL);
+  mStepMode = FaultStepOff;
 
   if (Steps != NULL) {
     *Steps = mStepCount;
@@ -354,6 +420,57 @@ FaultStepSelfTest (
   }
 
   return Status;
+}
+
+VOID
+FaultStepBeginTrace (
+  IN UINT64  CodeLo,
+  IN UINT64  CodeHi,
+  IN UINT8   *Buffer,
+  IN UINTN   BufLen
+  )
+{
+  //
+  // Reserve an 8-byte header ([u32 count][u32 record_size]); records follow it. If the
+  // buffer cannot even hold the header, disable recording (stepping still resumes).
+  //
+  if ((Buffer != NULL) && (BufLen >= sizeof (UINT64))) {
+    mTraceHdr = Buffer;
+    mTraceRec = Buffer + sizeof (UINT64);
+    mTraceCap = BufLen - sizeof (UINT64);
+  } else {
+    mTraceHdr = NULL;
+    mTraceRec = NULL;
+    mTraceCap = 0;
+  }
+
+  mTraceLo  = CodeLo;
+  mTraceHi  = CodeHi;
+  mTraceOff = 0;
+  mTraceNum = 0;
+
+  mStepMode = FaultStepTrace;   // arm last; the trampoline sets TF to start tracing
+}
+
+UINTN
+FaultStepEndTrace (
+  VOID
+  )
+{
+  UINTN  Count;
+
+  mStepMode = FaultStepOff;
+  Count     = mTraceNum;
+
+  //
+  // Write the trace header: [u32 record_count][u32 record_size].
+  //
+  if (mTraceHdr != NULL) {
+    ((UINT32 *)mTraceHdr)[0] = (UINT32)Count;
+    ((UINT32 *)mTraceHdr)[1] = (UINT32)FAULT_TRACE_REC_SIZE;
+  }
+
+  return Count;
 }
 
 CONST CHAR8 *

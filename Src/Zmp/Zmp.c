@@ -819,9 +819,17 @@ HandleGetRegs (
 // back as `rax`; `rdtsc` is the elapsed TSC across the run (both 0 when faulted).
 // Bulk output is written by the code into out_buf and read back with BUFREAD.
 //
+// With the STEP flag the code is single-stepped: a register trace is written into
+// out_buf (the code gets no output buffer of its own) and read back with BUFREAD; the
+// trace buffer is [u32 count][u32 record_size][records...]. A software breakpoint is
+// just an int3 (0xCC) byte in the code: it raises #BP, reported like any caught fault
+// (faulted = 1, vector = 3) with the registers at the breakpoint.
+//
 #define ZMP_EXEC_REQ_SIZE          (ZMP_MSG_TYPE_SIZE + sizeof (UINT32) + 2 * sizeof (UINT16) + 2 * sizeof (UINT32))
 #define ZMP_EXEC_DEFAULT_TIMEOUT   1000000    // 1 s when the request says 0
 #define ZMP_EXEC_MAX_TIMEOUT       10000000   // 10 s cap so a run cannot wedge control for long
+#define ZMP_EXEC_FLAG_STEP         0x1        // trace single-step (matches EXEC_FLAG_STEP)
+#define ZMP_EXEC_FLAG_ALL          (ZMP_EXEC_FLAG_STEP)
 
 STATIC
 EFI_STATUS
@@ -834,6 +842,8 @@ HandleExecCode (
   )
 {
   EXEC_CONTEXT  Ctx;
+  EXEC_STEP     StepDesc;
+  EXEC_STEP     *StepPtr;
   FAULT_INFO    Regs;
   EFI_STATUS    Status;
   UINT32        Core;
@@ -864,10 +874,10 @@ HandleExecCode (
   ConsolePrint (L"ZMP: EXECUTECODE core %u code %u out %u\n", Core, (UINT32)CodeBuf, (UINT32)OutBuf);
 
   //
-  // Flags are reserved in v1 (stepping/breakpoints come later); reject anything set
-  // so a host does not assume unimplemented behavior silently took effect.
+  // Reject unknown flag bits so a host does not assume unimplemented behavior
+  // silently took effect.
   //
-  if (Flags != 0) {
+  if ((Flags & ~(UINT32)ZMP_EXEC_FLAG_ALL) != 0) {
     return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_PARAM);
   }
 
@@ -914,8 +924,25 @@ HandleExecCode (
   Ctx.OutLen   = OutCap;
   Ctx.CoreId   = Core;
 
+  //
+  // Trace single-step: the output buffer holds the register trace instead of the
+  // code's own output, so clear the code's view of it and point the tracer at it.
+  //
+  StepPtr = NULL;
+  if ((Flags & ZMP_EXEC_FLAG_STEP) != 0) {
+    Ctx.OutAddr = 0;
+    Ctx.OutLen  = 0;
+
+    ZeroMem (&StepDesc, sizeof (StepDesc));
+    StepDesc.CodeLo   = CodeAddr;
+    StepDesc.CodeHi   = CodeAddr + CodeReceived;
+    StepDesc.TraceBuf = (UINT8 *)(UINTN)OutAddr;
+    StepDesc.TraceLen = OutCap;
+    StepPtr           = &StepDesc;
+  }
+
   ZeroMem (&Regs, sizeof (Regs));
-  Status = ExecRunOnCore (Core, &Ctx, Timeout, &SandboxOk, &Faulted, &Regs);
+  Status = ExecRunOnCore (Core, &Ctx, StepPtr, Timeout, &SandboxOk, &Faulted, &Regs);
   if (EFI_ERROR (Status)) {
     ConsolePrint (L"ZMP:   core %u unreachable (%r)\n", Core, Status);
     return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_CORE);
@@ -935,6 +962,8 @@ HandleExecCode (
     }
 
     ConsolePrint (L"ZMP:   code faulted (%a) at rip 0x%lx\n", FaultName (Regs.Vector), Regs.Rip);
+  } else if (StepPtr != NULL) {
+    ConsolePrint (L"ZMP:   code stepped, ret 0x%lx, %u trace records\n", Ctx.Ret, (UINT32)StepPtr->Records);
   } else {
     ConsolePrint (L"ZMP:   code ok, ret 0x%lx, %lu ticks\n", Ctx.Ret, Ctx.Rdtsc);
   }

@@ -141,6 +141,44 @@ FaultStepSelfTest (
   OUT BOOLEAN  *Completed  OPTIONAL
   );
 
+//
+// A trace buffer written by FaultStepBeginTrace/FaultStepEndTrace holds an 8-byte
+// header followed by fixed-size records: [u32 count][u32 record_size][records...].
+// Each record is 18 UINT64 in this order: Rip, Rflags, Rax, Rbx, Rcx, Rdx, Rsi, Rdi,
+// Rbp, Rsp, R8, R9, R10, R11, R12, R13, R14, R15. Kept in sync with the host parser.
+//
+#define FAULT_TRACE_HEADER_SIZE  8
+#define FAULT_TRACE_RECORD_SIZE  (18 * sizeof (UINT64))
+
+/**
+  Arm trace single-stepping of code in [CodeLo, CodeHi). Each single-step (#DB) whose
+  RIP falls in that range appends a register record to Buffer (after an 8-byte header);
+  stepping stops when RIP leaves the range or Buffer fills. Call before running the
+  code under FaultProtect; the run's trampoline sets RFLAGS.TF to begin.
+
+  @param[in]  CodeLo   Start of the code range (inclusive).
+  @param[in]  CodeHi   End of the code range (exclusive).
+  @param[in]  Buffer   Trace buffer (may be NULL to disable recording).
+  @param[in]  BufLen   Trace buffer size in bytes.
+**/
+VOID
+FaultStepBeginTrace (
+  IN UINT64  CodeLo,
+  IN UINT64  CodeHi,
+  IN UINT8   *Buffer,
+  IN UINTN   BufLen
+  );
+
+/**
+  Disarm trace single-stepping and finalize the trace buffer (writes the header).
+
+  @return  The number of records captured.
+**/
+UINTN
+FaultStepEndTrace (
+  VOID
+  );
+
 /**
   Short ASCII mnemonic for an exception vector, e.g. "#GP".
 **/

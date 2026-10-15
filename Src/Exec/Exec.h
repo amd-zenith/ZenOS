@@ -37,7 +37,26 @@ typedef struct {
   UINT64    CoreId;        // in:  processor number the code runs on
   UINT64    Ret;           // out: the code's return value (RAX after it returns)
   UINT64    Rdtsc;         // out: elapsed TSC ticks across the call
+  UINT64    Flags;         // in:  EXEC_FLAG_* (read by the trampoline)
 } EXEC_CONTEXT;
+
+//
+// EXEC_CONTEXT.Flags bits (read by ZenExecRun in ExecTrampoline.nasm).
+//
+#define EXEC_FLAG_STEP  0x1   // arm RFLAGS.TF so the code is single-stepped
+
+//
+// Trace single-step descriptor for ExecRunOnCore. When passed, the code is run one
+// instruction at a time and a register record is appended to TraceBuf for each step
+// whose RIP is in [CodeLo, CodeHi); see Fault.h for the trace buffer format.
+//
+typedef struct {
+  UINT64    CodeLo;      // in:  code range start (inclusive)
+  UINT64    CodeHi;      // in:  code range end (exclusive)
+  UINT8     *TraceBuf;   // in:  trace buffer base
+  UINTN     TraceLen;    // in:  trace buffer size in bytes
+  UINTN     Records;     // out: number of records captured
+} EXEC_STEP;
 
 /**
   Assembly trampoline: call the code at Ctx->CodeAddr with a pointer to Ctx in RAX,
@@ -63,6 +82,8 @@ ZenExecRun (
 
   @param[in]      Core       Target processor number (from MPINFO).
   @param[in,out]  Ctx        Exec context; Ret/Rdtsc are filled on a clean return.
+  @param[in,out]  Step       Trace single-step descriptor, or NULL to run normally.
+                             When set, Step->Records is filled with the trace length.
   @param[in]      TimeoutUs  Per-run timeout on an AP, microseconds.
   @param[out]     SandboxOk  TRUE if the fault sandbox came up on the target core.
   @param[out]     Faulted    TRUE if the code raised a CPU exception (caught).
@@ -75,6 +96,7 @@ EFI_STATUS
 ExecRunOnCore (
   IN     UINT32        Core,
   IN OUT EXEC_CONTEXT  *Ctx,
+  IN OUT EXEC_STEP     *Step       OPTIONAL,
   IN     UINTN         TimeoutUs,
   OUT    BOOLEAN       *SandboxOk,
   OUT    BOOLEAN       *Faulted,

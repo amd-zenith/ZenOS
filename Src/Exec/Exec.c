@@ -19,6 +19,7 @@
 STATIC_ASSERT (OFFSET_OF (EXEC_CONTEXT, CodeAddr) == 0, "trampoline expects CodeAddr at 0");
 STATIC_ASSERT (OFFSET_OF (EXEC_CONTEXT, Ret) == 64, "trampoline expects Ret at 64");
 STATIC_ASSERT (OFFSET_OF (EXEC_CONTEXT, Rdtsc) == 72, "trampoline expects Rdtsc at 72");
+STATIC_ASSERT (OFFSET_OF (EXEC_CONTEXT, Flags) == 80, "trampoline expects Flags at 80");
 
 //
 // FaultProtect runs this with the EXEC_CONTEXT as its opaque argument. Keeping the
@@ -73,6 +74,7 @@ EFI_STATUS
 ExecRunOnCore (
   IN     UINT32        Core,
   IN OUT EXEC_CONTEXT  *Ctx,
+  IN OUT EXEC_STEP     *Step       OPTIONAL,
   IN     UINTN         TimeoutUs,
   OUT    BOOLEAN       *SandboxOk,
   OUT    BOOLEAN       *Faulted,
@@ -85,7 +87,23 @@ ExecRunOnCore (
   ZeroMem (&Op, sizeof (Op));
   Op.Ctx = Ctx;
 
+  //
+  // Trace single-step: tell the trampoline to set RFLAGS.TF (EXEC_FLAG_STEP) and arm
+  // the fault module's tracer for the code range. FaultStepBeginTrace sets shared
+  // state consumed by the handler on the target core; MpRunOnCore is blocking, so
+  // there is no concurrent run.
+  //
+  if (Step != NULL) {
+    Ctx->Flags |= EXEC_FLAG_STEP;
+    FaultStepBeginTrace (Step->CodeLo, Step->CodeHi, Step->TraceBuf, Step->TraceLen);
+  }
+
   Status = MpRunOnCore (Core, ExecCoreProc, &Op, TimeoutUs);
+
+  if (Step != NULL) {
+    Step->Records = FaultStepEndTrace ();
+  }
+
   if (EFI_ERROR (Status)) {
     return Status;
   }

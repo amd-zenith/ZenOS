@@ -48,6 +48,17 @@ ASM_PFX(ZenExecRun):
     mov     rcx, [rsp + 0x30]   ; reload Ctx (0x28 + the 8B start-TSC slot)
     mov     r11, [rcx]          ; r11 = Ctx->CodeAddr
     mov     rax, rcx            ; context pointer -> RAX for the uploaded code
+
+    ; If Ctx->Flags (offset 80) has EXEC_FLAG_STEP (0x1), set RFLAGS.TF so the code is
+    ; single-stepped. popfq must be immediately followed by the CALL: the #DB that TF
+    ; arms is deferred to after the instruction following popfq, so it first fires at
+    ; the code's entry (the call target) rather than inside this trampoline.
+    test    byte [rcx + 80], 0x1
+    jz      .nostep
+    pushfq
+    or      dword [rsp], 0x100  ; set RFLAGS.TF (bit 8)
+    popfq
+.nostep:
     call    r11                 ; run it; return value comes back in RAX
 
     mov     r9, rax             ; stash the return value (no call before we store it)

@@ -184,11 +184,11 @@ Request `data`:
 
 Response `data`:
 
-| Offset | Size  | Field    | Description                                    |
-| -----: | ----- | -------- | ---------------------------------------------- |
-|      0 | 2     | `buffer` | Buffer index, little-endian.                   |
-|      2 | 4     | `len`    | Bytes returned, little-endian (<= requested).  |
-|      6 | `len` | `data`   | The buffer bytes starting at `offset`.         |
+| Offset | Size  | Field    | Description                                   |
+| -----: | ----- | -------- | --------------------------------------------- |
+|      0 | 2     | `buffer` | Buffer index, little-endian.                  |
+|      2 | 4     | `len`    | Bytes returned, little-endian (<= requested). |
+|      6 | `len` | `data`   | The buffer bytes starting at `offset`.        |
 
 ### 3.9 READMSR (`type` = 0x0008)
 
@@ -306,32 +306,59 @@ back afterwards with BUFREAD, including any partial writes if the run faulted. I
 must be a different buffer from `code_buf`.
 
 `timeout_us` bounds a run on an AP (0 selects the device default); the device caps
-it so a run cannot hold the control plane indefinitely. `flags` is reserved and
-must be 0.
+it so a run cannot hold the control plane indefinitely.
+
+`flags` is a bitmask:
+
+|  Bit | Name | Meaning                                                             |
+| ---: | ---- | ------------------------------------------------------------------- |
+|    0 | STEP | Trace single-step: record a register snapshot for each instruction. |
+
+Unknown flag bits are rejected (0x0003).
+
+**Trace single-step (STEP).** The code is run one instruction at a time (RFLAGS.TF),
+and a register record is written to `out_buf` for each step whose RIP lies inside the
+code buffer; stepping stops when RIP leaves the code (its RET or a jump out), the
+buffer fills, or a real fault occurs. In STEP mode `out_buf` holds the trace, so the
+code is given no output buffer of its own (`out_addr` = 0). Read the trace back with
+BUFREAD; it is `[u32 count][u32 record_size][records...]`, where each record is 18
+unsigned 64-bit little-endian fields in this order: `rip`, `rflags`, then the 16 GPRs
+`rax`, `rbx`, `rcx`, `rdx`, `rsi`, `rdi`, `rbp`, `rsp`, `r8`..`r15`. A record's `rip`
+is the instruction pointer captured before that instruction executes.
+
+**Software breakpoints.** A software breakpoint needs no flag: place an `int3` byte
+(`0xCC`) in the code (for example by uploading it that way). Executing it raises
+`#BP`, reported like any caught fault (`faulted` = 1, `vector` = 3) with the registers
+at the breakpoint; the reported `rip` points just past the `0xCC` byte.
+
+`out_buf` is cleared before the run and marked fully readable, so the output (or the
+STEP trace) is read back afterwards with BUFREAD, including any partial data if the
+run faulted. It must be a different buffer from `code_buf`.
 
 Errors: 0x0007 bad `code_buf`/`out_buf` index, 0x0008 `code_buf` not fully uploaded,
-0x0003 bad parameter (e.g. `code_buf` == `out_buf`, or `flags` != 0), 0x0006
+0x0003 bad parameter (e.g. `code_buf` == `out_buf`, or an unknown `flags` bit), 0x0006
 invalid/unreachable core, 0x0005 the fault sandbox is unavailable on the core.
 
 Request `data`:
 
-| Offset | Size | Field        | Description                                     |
-| -----: | ---- | ------------ | ----------------------------------------------- |
-|      0 | 4    | `core`       | Target processor number, little-endian.         |
-|      4 | 2    | `code_buf`   | Buffer holding the code, little-endian.          |
-|      6 | 2    | `out_buf`    | Output buffer (cleared first), little-endian.     |
-|      8 | 4    | `timeout_us` | Run timeout in microseconds (0 = default).       |
-|     12 | 4    | `flags`      | Reserved, must be 0.                             |
+| Offset | Size | Field        | Description                                         |
+| -----: | ---- | ------------ | --------------------------------------------------- |
+|      0 | 4    | `core`       | Target processor number, little-endian.             |
+|      4 | 2    | `code_buf`   | Buffer holding the code, little-endian.             |
+|      6 | 2    | `out_buf`    | Output/trace buffer (cleared first), little-endian. |
+|      8 | 4    | `timeout_us` | Run timeout in microseconds (0 = default).          |
+|     12 | 4    | `flags`      | Flag bitmask (see above).                           |
 
 Response `data` (the register block is present only when `faulted` is 1):
 
-| Offset | Size | Field     | Description                                          |
-| -----: | ---- | --------- | ---------------------------------------------------- |
-|      0 | 1    | `faulted` | 1 if the code raised a CPU exception, else 0.        |
-|      1 | 1    | `vector`  | Fault vector when `faulted` (e.g. 6 = #UD), else 0.  |
-|      2 | 8    | `rdtsc`   | Elapsed TSC ticks across the run (0 on fault).       |
-|     10 | 8    | `rax`     | The code's return value in RAX (0 on fault).         |
-|     18 | 216  | `regs`    | Captured `FAULT_INFO` register block, only if faulted. |
+| Offset | Size | Field     | Description                                                  |
+| -----: | ---- | --------- | ------------------------------------------------------------ |
+|      0 | 1    | `faulted` | 1 if the code raised a CPU exception, else 0.                |
+|      1 | 1    | `vector`  | Fault vector when `faulted` (e.g. 6 = #UD, 3 = #BP), else 0. |
+|      2 | 8    | `rdtsc`   | Elapsed TSC ticks across the run (0 on fault).               |
+|     10 | 8    | `rax`     | The code's return value in RAX (0 on fault).                 |
+|     18 | 216  | `regs`    | Captured `FAULT_INFO` register block, only if faulted.       |
 
 The `regs` block has the same 27-field layout as the GETREGS response after its
-leading `core` field (see 3.11).
+leading `core` field (see 3.11). In STEP mode the trace length comes from the trace
+buffer header, so a successful STEP run uses the normal (non-faulted) response.

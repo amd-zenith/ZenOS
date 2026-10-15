@@ -15,14 +15,37 @@
 // arbitrary machine code and experimental microcode safely.
 //
 
-/// Captured state of a CPU exception.
+/// Captured CPU state from an exception. All fields are u64 and packed (no
+/// padding), so the whole struct serializes directly onto the wire for GETREGS;
+/// keep this field order in sync with the host client's register block.
 typedef struct {
-  UINTN     Vector;     // exception vector (EFI_EXCEPTION_TYPE)
+  UINT64    Captured;   // 1 if these registers came from a fault, else 0
+  UINT64    Vector;     // exception vector (EFI_EXCEPTION_TYPE)
   UINT64    ErrorCode;  // exception error code, if the vector pushes one
   UINT64    Rip;        // faulting instruction pointer
-  UINT64    Rsp;        // stack pointer at fault
   UINT64    Rflags;
+  UINT64    Rax;
+  UINT64    Rbx;
+  UINT64    Rcx;
+  UINT64    Rdx;
+  UINT64    Rsi;
+  UINT64    Rdi;
+  UINT64    Rbp;
+  UINT64    Rsp;        // stack pointer at fault
+  UINT64    R8;
+  UINT64    R9;
+  UINT64    R10;
+  UINT64    R11;
+  UINT64    R12;
+  UINT64    R13;
+  UINT64    R14;
+  UINT64    R15;
+  UINT64    Cr0;
   UINT64    Cr2;        // faulting address for #PF
+  UINT64    Cr3;
+  UINT64    Cr4;
+  UINT64    Cs;
+  UINT64    Ss;
 } FAULT_INFO;
 
 /// A function that can be run inside the fault sandbox.
@@ -74,6 +97,15 @@ FaultProtect (
   IN  FAULT_PROTECTED_FN  Func,
   IN  VOID                *Context,
   OUT FAULT_INFO          *Info
+  );
+
+/**
+  Copy the most recent captured fault state (from the last FaultProtect run that
+  faulted). Captured is 0 if no fault has been captured since the last run started.
+**/
+VOID
+FaultGetLast (
+  OUT FAULT_INFO  *Info
   );
 
 /**

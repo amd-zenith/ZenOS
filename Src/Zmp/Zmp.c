@@ -30,6 +30,7 @@
 #define ZMP_MSG_BUFREAD    0x0007  // host -> device: read a device buffer's contents
 #define ZMP_MSG_READMSR    0x0008  // host -> device: read an MSR on a core
 #define ZMP_MSG_WRITEMSR   0x0009  // host -> device: write an MSR on a core
+#define ZMP_MSG_GETREGS    0x000A  // host -> device: report a core's last-fault registers
 
 //
 // ERROR codes (the data of an ERROR message, u16 little-endian).
@@ -276,13 +277,21 @@ WriteMsrProtected (
 // on an AP). All inputs and outputs travel in this one structure.
 //
 typedef struct {
-  UINT32     Index;
-  UINT64     Value;      // in: value to write; out: value read
-  BOOLEAN    IsWrite;
-  BOOLEAN    SandboxOk;  // out: the fault sandbox is active on the target core
-  BOOLEAN    Faulted;    // out: the access raised a CPU exception
-  UINTN      Vector;     // out: faulting vector when Faulted
+  UINT32        Index;
+  UINT64        Value;      // in: value to write; out: value read
+  BOOLEAN       IsWrite;
+  BOOLEAN       SandboxOk;  // out: the fault sandbox is active on the target core
+  BOOLEAN       Faulted;    // out: the access raised a CPU exception
+  UINTN         Vector;     // out: faulting vector when Faulted
+  FAULT_INFO    Regs;       // out: captured CPU state when Faulted
 } ZMP_MSR_CORE_OP;
+
+//
+// Last captured fault registers per core, served by GETREGS. Written whenever a
+// sandboxed operation faults on a core; Captured stays 0 until the first fault.
+// MP operations are strictly blocking, so there is no concurrent writer here.
+//
+STATIC FAULT_INFO  mCoreRegs[MP_MAX_CORES];
 
 //
 // Runs on the target core (inline on the BSP, or on an AP via StartupThisAP).
@@ -300,6 +309,8 @@ MsrCoreProc (
   ZMP_MSR_OP       Inner;
   FAULT_INFO       Fault;
 
+  ZeroMem (&Fault, sizeof (Fault));
+
   Op->SandboxOk = (BOOLEAN)(!EFI_ERROR (FaultInitCore ()));
   if (!Op->SandboxOk) {
     return; // do not touch MSRs without a net to catch a fault
@@ -316,6 +327,7 @@ MsrCoreProc (
 
   Op->Vector = Fault.Vector;
   Op->Value  = Inner.Value;
+  CopyMem (&Op->Regs, &Fault, sizeof (FAULT_INFO));
 }
 
 //
@@ -363,6 +375,15 @@ RunMsrOnCore (
   }
 
   if (Op->Faulted) {
+    //
+    // Latch the captured registers for this core so a later GETREGS can report
+    // them. Core is already a reachable processor number here (MpRunOnCore
+    // validated it), hence within the mCoreRegs range.
+    //
+    if (Core < MP_MAX_CORES) {
+      CopyMem (&mCoreRegs[Core], &Op->Regs, sizeof (FAULT_INFO));
+    }
+
     ConsolePrint (L"ZMP:   faulted (%a)\n", FaultName (Op->Vector));
     return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_EXEC_FAULT);
   }
@@ -729,6 +750,63 @@ HandleMpInfo (
   return EFI_SUCCESS;
 }
 
+//
+// GETREGS: request [type][u32 core]; response [type][u32 core] followed by the
+// core's last captured fault state as a packed FAULT_INFO (27 u64 fields, LE).
+// The registers come from the most recent sandboxed operation that faulted on
+// that core; Captured is 0 if none has faulted since boot. GETREGS never runs
+// code on the target core, so it works even for a core that is wedged.
+//
+STATIC
+EFI_STATUS
+HandleGetRegs (
+  IN  CONST UINT8  *InFrame,
+  IN  UINTN        InLen,
+  OUT UINT8        *OutFrame,
+  IN  UINTN        OutCapacity,
+  OUT UINTN        *OutLen
+  )
+{
+  MP_TOPOLOGY  Topo;
+  EFI_STATUS   Status;
+  UINT32       Core;
+  UINTN        Pos;
+
+  if (InLen < ZMP_MSG_TYPE_SIZE + sizeof (UINT32)) {
+    ConsolePrint (L"ZMP: GETREGS bad parameters\n");
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_PARAM);
+  }
+
+  Core = ReadU32LE (InFrame, ZMP_MSG_TYPE_SIZE);
+
+  Status = MpGetTopology (&Topo);
+  if (EFI_ERROR (Status)) {
+    ConsolePrint (L"ZMP: GETREGS unavailable (%r)\n", Status);
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_UNAVAILABLE);
+  }
+
+  if ((Core >= Topo.Count) || (Core >= MP_MAX_CORES)) {
+    ConsolePrint (L"ZMP: GETREGS bad core %u\n", Core);
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_CORE);
+  }
+
+  ConsolePrint (L"ZMP: GETREGS core %u (captured %u)\n", Core, (UINT32)mCoreRegs[Core].Captured);
+
+  if (OutCapacity < ZMP_MSG_TYPE_SIZE + sizeof (UINT32) + sizeof (FAULT_INFO)) {
+    return EFI_BUFFER_TOO_SMALL;
+  }
+
+  Pos             = 0;
+  OutFrame[Pos++] = (UINT8)(ZMP_MSG_GETREGS & 0xFF);
+  OutFrame[Pos++] = (UINT8)(ZMP_MSG_GETREGS >> 8);
+  CopyMem (OutFrame + Pos, &Core, sizeof (UINT32));
+  Pos += sizeof (UINT32);
+  CopyMem (OutFrame + Pos, &mCoreRegs[Core], sizeof (FAULT_INFO)); // packed, LE on x86
+  Pos += sizeof (FAULT_INFO);
+  *OutLen = Pos;
+  return EFI_SUCCESS;
+}
+
 EFI_STATUS
 ZmpDispatch (
   IN  CONST UINT8  *InFrame,
@@ -786,6 +864,9 @@ ZmpDispatch (
 
     case ZMP_MSG_WRITEMSR:
       return HandleWriteMsr (InFrame, InLen, OutFrame, OutCapacity, OutLen);
+
+    case ZMP_MSG_GETREGS:
+      return HandleGetRegs (InFrame, InLen, OutFrame, OutCapacity, OutLen);
 
     default:
       ConsolePrint (L"ZMP: unknown command 0x%04x\n", (UINT32)Type);

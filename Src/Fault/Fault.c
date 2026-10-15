@@ -40,12 +40,35 @@ FaultHandler (
   IN EFI_SYSTEM_CONTEXT        SystemContext
   )
 {
-  mFault.Vector    = (UINTN)InterruptType;
-  mFault.ErrorCode = SystemContext.SystemContextX64->ExceptionData;
-  mFault.Rip       = SystemContext.SystemContextX64->Rip;
-  mFault.Rsp       = SystemContext.SystemContextX64->Rsp;
-  mFault.Rflags    = SystemContext.SystemContextX64->Rflags;
-  mFault.Cr2       = SystemContext.SystemContextX64->Cr2;
+  EFI_SYSTEM_CONTEXT_X64  *Ctx = SystemContext.SystemContextX64;
+
+  mFault.Captured  = 1;
+  mFault.Vector    = (UINT64)InterruptType;
+  mFault.ErrorCode = Ctx->ExceptionData;
+  mFault.Rip       = Ctx->Rip;
+  mFault.Rflags    = Ctx->Rflags;
+  mFault.Rax       = Ctx->Rax;
+  mFault.Rbx       = Ctx->Rbx;
+  mFault.Rcx       = Ctx->Rcx;
+  mFault.Rdx       = Ctx->Rdx;
+  mFault.Rsi       = Ctx->Rsi;
+  mFault.Rdi       = Ctx->Rdi;
+  mFault.Rbp       = Ctx->Rbp;
+  mFault.Rsp       = Ctx->Rsp;
+  mFault.R8        = Ctx->R8;
+  mFault.R9        = Ctx->R9;
+  mFault.R10       = Ctx->R10;
+  mFault.R11       = Ctx->R11;
+  mFault.R12       = Ctx->R12;
+  mFault.R13       = Ctx->R13;
+  mFault.R14       = Ctx->R14;
+  mFault.R15       = Ctx->R15;
+  mFault.Cr0       = Ctx->Cr0;
+  mFault.Cr2       = Ctx->Cr2;
+  mFault.Cr3       = Ctx->Cr3;
+  mFault.Cr4       = Ctx->Cr4;
+  mFault.Cs        = Ctx->Cs;
+  mFault.Ss        = Ctx->Ss;
 
   if (mArmed) {
     mArmed = FALSE;
@@ -192,6 +215,16 @@ FaultProtect (
   }
 
   return EFI_DEVICE_ERROR;
+}
+
+VOID
+FaultGetLast (
+  OUT FAULT_INFO  *Info
+  )
+{
+  if (Info != NULL) {
+    CopyMem (Info, &mFault, sizeof (mFault));
+  }
 }
 
 //

@@ -227,3 +227,58 @@ Request `data`:
 |      8 | 8    | `value` | Value to write (EDX:EAX), unsigned little-endian. |
 
 Response `data` is empty (`type` = 0x0009 with no payload).
+
+### 3.11 GETREGS (`type` = 0x000A)
+
+Report a core's last captured fault state (`core` is a processor number from MPINFO).
+When a sandboxed operation (such as a faulting READMSR/WRITEMSR) raises a CPU
+exception on a core, the device latches that core's full register state; GETREGS
+reads it back. `captured` is 0 until the first fault on that core since boot (all
+other fields are then 0). GETREGS only reads latched state and never runs code on
+the target core, so it works even if the core is wedged.
+
+An invalid/unreachable core replies with ERROR code 0x0006; if multi-processor
+services are unavailable, ERROR code 0x0005.
+
+Request `data`:
+
+| Offset | Size | Field  | Description                             |
+| -----: | ---- | ------ | --------------------------------------- |
+|      0 | 4    | `core` | Target processor number, little-endian. |
+
+Response `data` begins with the core, then the captured register block (27
+unsigned 64-bit little-endian fields, in this fixed order):
+
+| Offset | Size | Field        | Description                                     |
+| -----: | ---- | ------------ | ----------------------------------------------- |
+|      0 | 4    | `core`       | Processor number, little-endian.                |
+|      4 | 8    | `captured`   | 1 if a fault has been captured, else 0.         |
+|     12 | 8    | `vector`     | Exception vector (e.g. 13 = #GP, 14 = #PF).     |
+|     20 | 8    | `error_code` | Exception error code, if the vector pushes one. |
+|     28 | 8    | `rip`        | Faulting instruction pointer.                   |
+|     36 | 8    | `rflags`     |                                                 |
+|     44 | 8    | `rax`        |                                                 |
+|     52 | 8    | `rbx`        |                                                 |
+|     60 | 8    | `rcx`        |                                                 |
+|     68 | 8    | `rdx`        |                                                 |
+|     76 | 8    | `rsi`        |                                                 |
+|     84 | 8    | `rdi`        |                                                 |
+|     92 | 8    | `rbp`        |                                                 |
+|    100 | 8    | `rsp`        | Stack pointer at the fault.                     |
+|    108 | 8    | `r8`         |                                                 |
+|    116 | 8    | `r9`         |                                                 |
+|    124 | 8    | `r10`        |                                                 |
+|    132 | 8    | `r11`        |                                                 |
+|    140 | 8    | `r12`        |                                                 |
+|    148 | 8    | `r13`        |                                                 |
+|    156 | 8    | `r14`        |                                                 |
+|    164 | 8    | `r15`        |                                                 |
+|    172 | 8    | `cr0`        |                                                 |
+|    180 | 8    | `cr2`        | Faulting linear address for #PF.                |
+|    188 | 8    | `cr3`        |                                                 |
+|    196 | 8    | `cr4`        |                                                 |
+|    204 | 8    | `cs`         | Code segment selector at the fault.             |
+|    212 | 8    | `ss`         | Stack segment selector at the fault.            |
+
+The register block is the device's `FAULT_INFO` structure serialized verbatim;
+its field order is kept in sync between `Src/Fault/Fault.h` and the host client.

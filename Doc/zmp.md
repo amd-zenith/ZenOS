@@ -27,10 +27,10 @@ A larger `frame_len` closes the connection.
 A frame carries a message: a type followed by message-specific data.
 Responses are messages too, framed the same way.
 
-| Offset | Size | Field  | Description                             |
-| -----: | ---- | ------ | --------------------------------------- |
-|      0 | 2    | `type` | Message type, unsigned little-endian.   |
-|      2 | ...  | `data` | Message-specific payload.               |
+| Offset | Size | Field  | Description                           |
+| -----: | ---- | ------ | ------------------------------------- |
+|      0 | 2    | `type` | Message type, unsigned little-endian. |
+|      2 | ...  | `data` | Message-specific payload.             |
 
 A bad or unknown message returns an ERROR (§3.1).
 
@@ -39,10 +39,11 @@ A bad or unknown message returns an ERROR (§3.1).
 Sent by the device when a request cannot be handled.
 `data` is a u16 little-endian error code:
 
-| Code   | Meaning                                          |
-| ------ | ------------------------------------------------ |
-| 0x0001 | Unknown message type.                            |
-| 0x0002 | Bad request (frame too short to contain a type). |
+| Code   | Meaning                                                     |
+| ------ | ----------------------------------------------------------- |
+| 0x0001 | Unknown message type.                                       |
+| 0x0002 | Bad request (frame malformed or wrong length).              |
+| 0x0003 | MSR access faulted (a CPU exception, e.g. #GP, was caught). |
 
 ### 3.2 PING (`type` = 0x0001)
 
@@ -50,28 +51,63 @@ The response repeats the request: same `type`, same `data`.
 
 ### 3.3 OSINFO (`type` = 0x0002)
 
-Request `data` is empty. The response `data` is a fixed binary structure
-(multi-byte fields little-endian). Offsets are within `data`, after the `type`:
+Request `data` is empty.
+The response `data` is a fixed binary structure.
+Offsets are within `data`, after the `type`:
 
-| Offset | Size | Field         | Description                      |
-| -----: | ---- | ------------- | -------------------------------- |
-|      0 | 1    | `zmp_version` | ZMP protocol version.            |
-|      1 | 1    | `ver_major`   | ZenOS version, major.            |
-|      2 | 1    | `ver_minor`   | ZenOS version, minor.            |
-|      3 | 1    | `ver_patch`   | ZenOS version, patch.            |
-|      4 | 2    | `build_year`  | Build year (e.g. 2026).          |
-|      6 | 1    | `build_month` | Build month (1-12).              |
-|      7 | 1    | `build_day`   | Build day (1-31).                |
+| Offset | Size | Field         | Description             |
+| -----: | ---- | ------------- | ----------------------- |
+|      0 | 1    | `zmp_version` | ZMP protocol version.   |
+|      1 | 1    | `ver_major`   | ZenOS version, major.   |
+|      2 | 1    | `ver_minor`   | ZenOS version, minor.   |
+|      3 | 1    | `ver_patch`   | ZenOS version, patch.   |
+|      4 | 2    | `build_year`  | Build year (e.g. 2026). |
+|      6 | 1    | `build_month` | Build month (1-12).     |
+|      7 | 1    | `build_day`   | Build day (1-31).       |
 
 ### 3.4 CPUID (`type` = 0x0003)
 
-Request `data` is empty. The response `data` is a fixed binary structure
-(multi-byte fields little-endian). Offsets are within `data`, after the `type`:
+Request `data` is empty.
+The response `data` is a fixed binary structure.
+Offsets are within `data`, after the `type`:
 
-| Offset | Size | Field       | Description                                          |
-| -----: | ---- | ----------- | ---------------------------------------------------- |
+| Offset | Size | Field       | Description                                                           |
+| -----: | ---- | ----------- | --------------------------------------------------------------------- |
 |      0 | 12   | `vendor`    | CPUID leaf 0 vendor string (e.g. `AuthenticAMD`), not NUL-terminated. |
-|     12 | 4    | `signature` | CPUID leaf 1 EAX (encodes family/model/stepping).    |
-|     16 | 2    | `family`    | Effective CPU family.                                |
-|     18 | 1    | `model`     | Effective CPU model.                                 |
-|     19 | 1    | `stepping`  | CPU stepping.                                        |
+|     12 | 4    | `signature` | CPUID leaf 1 EAX (encodes family/model/stepping).                     |
+|     16 | 2    | `family`    | Effective CPU family.                                                 |
+|     18 | 1    | `model`     | Effective CPU model.                                                  |
+|     19 | 1    | `stepping`  | CPU stepping.                                                         |
+
+### 3.5 READMSR (`type` = 0x0004)
+
+Read a Model-Specific Register on the device's current core.
+The access runs under the fault sandbox.
+If the CPU raises an exception (e.g. #GP for an unimplemented or non-readable MSR index), the device replies with ERROR code 0x0003 instead of hanging.
+`RDMSR 0x8B` returns the microcode patch level.
+
+Request `data`:
+
+| Offset | Size | Field   | Description                              |
+| -----: | ---- | ------- | ---------------------------------------- |
+|      0 | 4    | `index` | MSR index (ECX), unsigned little-endian. |
+
+Response `data`:
+
+| Offset | Size | Field   | Description                                  |
+| -----: | ---- | ------- | -------------------------------------------- |
+|      0 | 8    | `value` | MSR value (EDX:EAX), unsigned little-endian. |
+
+### 3.6 WRITEMSR (`type` = 0x0005)
+
+Write a Model-Specific Register on the device's current core, under the fault sandbox (a faulting write replies with ERROR code 0x0003).
+On success the response `data` is empty.
+
+Request `data`:
+
+| Offset | Size | Field   | Description                                       |
+| -----: | ---- | ------- | ------------------------------------------------- |
+|      0 | 4    | `index` | MSR index (ECX), unsigned little-endian.          |
+|      4 | 8    | `value` | Value to write (EDX:EAX), unsigned little-endian. |
+
+Response `data` is empty (`type` = 0x0005 with no payload).

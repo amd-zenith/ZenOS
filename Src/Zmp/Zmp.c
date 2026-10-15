@@ -9,22 +9,26 @@
 
 #include "Zmp.h"
 #include "Console/Console.h"
+#include "Fault/Fault.h"
 
 #define ZMP_MSG_TYPE_SIZE  2       // u16 little-endian message type
 
 //
 // Message types.
 //
-#define ZMP_MSG_ERROR   0x0000     // device -> host: a request could not be handled
-#define ZMP_MSG_PING    0x0001     // echo: response repeats the request
-#define ZMP_MSG_OSINFO  0x0002     // host -> device: report ZenOS information
-#define ZMP_MSG_CPUID   0x0003     // host -> device: report CPU identity
+#define ZMP_MSG_ERROR     0x0000   // device -> host: a request could not be handled
+#define ZMP_MSG_PING      0x0001   // echo: response repeats the request
+#define ZMP_MSG_OSINFO    0x0002   // host -> device: report ZenOS information
+#define ZMP_MSG_CPUID     0x0003   // host -> device: report CPU identity
+#define ZMP_MSG_READMSR   0x0004   // host -> device: read an MSR on the current core
+#define ZMP_MSG_WRITEMSR  0x0005   // host -> device: write an MSR on the current core
 
 //
 // ERROR codes (the data of an ERROR message, u16 little-endian).
 //
 #define ZMP_ERR_UNKNOWN_TYPE  0x0001
 #define ZMP_ERR_BAD_REQUEST   0x0002
+#define ZMP_ERR_MSR_FAULT     0x0003   // the MSR access raised a CPU exception
 
 //
 // Version info reported by OSINFO.
@@ -209,6 +213,135 @@ BuildCpuInfo (
   return EFI_SUCCESS;
 }
 
+//
+// One MSR access, shared between the request parsing and the fault-protected
+// trampolines below.
+//
+typedef struct {
+  UINT32    Index;
+  UINT64    Value;
+} ZMP_MSR_OP;
+
+//
+// Trampolines run under FaultProtect(): a bad MSR index (or reserved-bit write)
+// raises #GP, which the sandbox catches and reports instead of hanging the box.
+//
+STATIC
+VOID
+ReadMsrProtected (
+  IN VOID  *Context
+  )
+{
+  ZMP_MSR_OP  *Op = (ZMP_MSR_OP *)Context;
+
+  Op->Value = AsmReadMsr64 (Op->Index);
+}
+
+STATIC
+VOID
+WriteMsrProtected (
+  IN VOID  *Context
+  )
+{
+  ZMP_MSR_OP  *Op = (ZMP_MSR_OP *)Context;
+
+  AsmWriteMsr64 (Op->Index, Op->Value);
+}
+
+//
+// Parse a u32 little-endian MSR index at Frame[2..6) (after the message type).
+//
+STATIC
+UINT32
+ReadMsrIndex (
+  IN CONST UINT8  *Frame
+  )
+{
+  return (UINT32)(Frame[2] | ((UINT32)Frame[3] << 8) |
+                  ((UINT32)Frame[4] << 16) | ((UINT32)Frame[5] << 24));
+}
+
+//
+// READMSR: request [type][u32 index]; response [type][u64 value], LE.
+//
+STATIC
+EFI_STATUS
+HandleReadMsr (
+  IN  CONST UINT8  *InFrame,
+  IN  UINTN        InLen,
+  OUT UINT8        *OutFrame,
+  IN  UINTN        OutCapacity,
+  OUT UINTN        *OutLen
+  )
+{
+  ZMP_MSR_OP  Op;
+  FAULT_INFO  Fault;
+
+  if (InLen < ZMP_MSG_TYPE_SIZE + sizeof (UINT32)) {
+    ConsolePrint (L"ZMP: READMSR bad request\n");
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_REQUEST);
+  }
+
+  Op.Index = ReadMsrIndex (InFrame);
+  Op.Value = 0;
+  ConsolePrint (L"ZMP: READMSR 0x%08x\n", Op.Index);
+
+  if (FaultProtect (ReadMsrProtected, &Op, &Fault) == EFI_DEVICE_ERROR) {
+    ConsolePrint (L"ZMP:   faulted (%a)\n", FaultName (Fault.Vector));
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_MSR_FAULT);
+  }
+
+  if (OutCapacity < ZMP_MSG_TYPE_SIZE + sizeof (UINT64)) {
+    return EFI_BUFFER_TOO_SMALL;
+  }
+
+  OutFrame[0] = (UINT8)(ZMP_MSG_READMSR & 0xFF);
+  OutFrame[1] = (UINT8)(ZMP_MSG_READMSR >> 8);
+  CopyMem (OutFrame + ZMP_MSG_TYPE_SIZE, &Op.Value, sizeof (UINT64)); // LE on x86
+  *OutLen = ZMP_MSG_TYPE_SIZE + sizeof (UINT64);
+  return EFI_SUCCESS;
+}
+
+//
+// WRITEMSR: request [type][u32 index][u64 value]; response [type] (empty data).
+//
+STATIC
+EFI_STATUS
+HandleWriteMsr (
+  IN  CONST UINT8  *InFrame,
+  IN  UINTN        InLen,
+  OUT UINT8        *OutFrame,
+  IN  UINTN        OutCapacity,
+  OUT UINTN        *OutLen
+  )
+{
+  ZMP_MSR_OP  Op;
+  FAULT_INFO  Fault;
+
+  if (InLen < ZMP_MSG_TYPE_SIZE + sizeof (UINT32) + sizeof (UINT64)) {
+    ConsolePrint (L"ZMP: WRITEMSR bad request\n");
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_REQUEST);
+  }
+
+  Op.Index = ReadMsrIndex (InFrame);
+  CopyMem (&Op.Value, InFrame + ZMP_MSG_TYPE_SIZE + sizeof (UINT32), sizeof (UINT64));
+  ConsolePrint (L"ZMP: WRITEMSR 0x%08x = 0x%lx\n", Op.Index, Op.Value);
+
+  if (FaultProtect (WriteMsrProtected, &Op, &Fault) == EFI_DEVICE_ERROR) {
+    ConsolePrint (L"ZMP:   faulted (%a)\n", FaultName (Fault.Vector));
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_MSR_FAULT);
+  }
+
+  if (OutCapacity < ZMP_MSG_TYPE_SIZE) {
+    return EFI_BUFFER_TOO_SMALL;
+  }
+
+  OutFrame[0] = (UINT8)(ZMP_MSG_WRITEMSR & 0xFF);
+  OutFrame[1] = (UINT8)(ZMP_MSG_WRITEMSR >> 8);
+  *OutLen = ZMP_MSG_TYPE_SIZE;
+  return EFI_SUCCESS;
+}
+
 EFI_STATUS
 ZmpDispatch (
   IN  CONST UINT8  *InFrame,
@@ -248,6 +381,12 @@ ZmpDispatch (
     case ZMP_MSG_CPUID:
       ConsolePrint (L"ZMP: CPUID\n");
       return BuildCpuInfo (OutFrame, OutCapacity, OutLen);
+
+    case ZMP_MSG_READMSR:
+      return HandleReadMsr (InFrame, InLen, OutFrame, OutCapacity, OutLen);
+
+    case ZMP_MSG_WRITEMSR:
+      return HandleWriteMsr (InFrame, InLen, OutFrame, OutCapacity, OutLen);
 
     default:
       ConsolePrint (L"ZMP: unknown command 0x%04x\n", (UINT32)Type);

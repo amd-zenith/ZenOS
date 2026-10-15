@@ -32,7 +32,7 @@ Responses are messages too, framed the same way.
 |      0 | 2    | `type` | Message type, unsigned little-endian. |
 |      2 | ...  | `data` | Message-specific payload.             |
 
-A bad or unknown message returns an ERROR (§3.1).
+A bad or unknown message returns an ERROR (3.1).
 
 ### 3.1 ERROR (`type` = 0x0000)
 
@@ -45,6 +45,7 @@ Sent by the device when a request cannot be handled.
 | 0x0002 | Bad request (frame malformed or wrong length).              |
 | 0x0003 | MSR access faulted (a CPU exception, e.g. #GP, was caught). |
 | 0x0004 | A required service/protocol is unavailable.                 |
+| 0x0005 | The target core is invalid or unreachable.                  |
 
 ### 3.2 PING (`type` = 0x0001)
 
@@ -108,16 +109,17 @@ Offsets are within `data`, after the `type`:
 
 ### 3.6 READMSR (`type` = 0x0005)
 
-Read a Model-Specific Register on the device's current core.
-The access runs under the fault sandbox.
-If the CPU raises an exception (e.g. #GP for an unimplemented or non-readable MSR index), the device replies with ERROR code 0x0003 instead of hanging.
-`RDMSR 0x8B` returns the microcode patch level.
+Read a Model-Specific Register on a chosen core (`core` is a processor number from MPINFO).
+It runs under the fault sandbox:
+  - A faulting write replies with ERROR code 0x0003
+  - An invalid/unreachable core replies with 0x0005
 
 Request `data`:
 
 | Offset | Size | Field   | Description                              |
 | -----: | ---- | ------- | ---------------------------------------- |
-|      0 | 4    | `index` | MSR index (ECX), unsigned little-endian. |
+|      0 | 4    | `core`  | Target processor number, little-endian.  |
+|      4 | 4    | `index` | MSR index (ECX), unsigned little-endian. |
 
 Response `data`:
 
@@ -127,14 +129,18 @@ Response `data`:
 
 ### 3.7 WRITEMSR (`type` = 0x0006)
 
-Write a Model-Specific Register on the device's current core, under the fault sandbox (a faulting write replies with ERROR code 0x0003).
+Write a Model-Specific Register on a chosen core (`core` is a processor number from MPINFO).
+It runs under the fault sandbox:
+  - A faulting write replies with ERROR code 0x0003
+  - An invalid/unreachable core replies with 0x0005
 On success the response `data` is empty.
 
 Request `data`:
 
 | Offset | Size | Field   | Description                                       |
 | -----: | ---- | ------- | ------------------------------------------------- |
-|      0 | 4    | `index` | MSR index (ECX), unsigned little-endian.          |
-|      4 | 8    | `value` | Value to write (EDX:EAX), unsigned little-endian. |
+|      0 | 4    | `core`  | Target processor number, little-endian.           |
+|      4 | 4    | `index` | MSR index (ECX), unsigned little-endian.          |
+|      8 | 8    | `value` | Value to write (EDX:EAX), unsigned little-endian. |
 
 Response `data` is empty (`type` = 0x0006 with no payload).

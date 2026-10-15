@@ -43,6 +43,22 @@ FaultInit (
   );
 
 /**
+  Install the exception sandbox on the CURRENT core's IDT.
+
+  Each logical processor has its own IDT, so code run on an AP (e.g. via
+  MpRunOnCore) must install the sandbox on that core before FaultProtect() can
+  catch its exceptions. FaultInit() already does this for the BSP (and registers
+  the handlers, which is global); call FaultInitCore() from the AP. Idempotent.
+
+  @retval EFI_SUCCESS  The sandbox is active on this core.
+  @retval other        Installing the exception handlers failed.
+**/
+EFI_STATUS
+FaultInitCore (
+  VOID
+  );
+
+/**
   Run Func(Context) under fault protection.
 
   @param[in]   Func     The function to run.

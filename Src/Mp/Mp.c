@@ -67,3 +67,55 @@ MpGetTopology (
 
   return EFI_SUCCESS;
 }
+
+EFI_STATUS
+MpRunOnCore (
+  IN UINTN         ProcessorNumber,
+  IN MP_CORE_PROC  Proc,
+  IN VOID          *Context,
+  IN UINTN         TimeoutMicroseconds
+  )
+{
+  EFI_STATUS                Status;
+  EFI_MP_SERVICES_PROTOCOL  *Mp;
+  UINTN                     Me;
+  BOOLEAN                   Finished;
+
+  if (Proc == NULL) {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  Status = gBS->LocateProtocol (&gEfiMpServiceProtocolGuid, NULL, (VOID **)&Mp);
+  if (EFI_ERROR (Status)) {
+    return EFI_NOT_FOUND;
+  }
+
+  Status = Mp->WhoAmI (Mp, &Me);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+
+  if (ProcessorNumber == Me) {
+    //
+    // The target is the current (bootstrap) processor. StartupThisAP rejects the
+    // BSP, so just run the function inline.
+    //
+    Proc (Context);
+    return EFI_SUCCESS;
+  }
+
+  //
+  // Blocking run on the AP (WaitEvent == NULL), bounded by the timeout so a
+  // wedged experiment core cannot hang the control plane.
+  //
+  Finished = FALSE;
+  return Mp->StartupThisAP (
+                Mp,
+                (EFI_AP_PROCEDURE)Proc,
+                ProcessorNumber,
+                NULL,
+                TimeoutMicroseconds,
+                Context,
+                &Finished
+                );
+}

@@ -32,6 +32,7 @@
 #define ZMP_ERR_BAD_REQUEST   0x0002
 #define ZMP_ERR_MSR_FAULT     0x0003   // the MSR access raised a CPU exception
 #define ZMP_ERR_UNAVAILABLE   0x0004   // a required service/protocol is unavailable
+#define ZMP_ERR_BAD_CORE      0x0005   // the target core is invalid or unreachable
 
 //
 // Version info reported by OSINFO.
@@ -217,7 +218,14 @@ BuildCpuInfo (
 }
 
 //
-// One MSR access, shared between the request parsing and the fault-protected
+// How long an MSR access may run on an AP before StartupThisAP gives up. A real
+// access (even a faulting one, which the sandbox recovers) completes in
+// microseconds; a timeout means the AP wedged, and only that AP is lost.
+//
+#define ZMP_MSR_CORE_TIMEOUT_US  1000000  // 1 second
+
+//
+// One MSR access, shared between request parsing and the fault-protected
 // trampolines below.
 //
 typedef struct {
@@ -252,20 +260,107 @@ WriteMsrProtected (
 }
 
 //
-// Parse a u32 little-endian MSR index at Frame[2..6) (after the message type).
+// A whole MSR request as executed on a target core (by MsrCoreProc, which may run
+// on an AP). All inputs and outputs travel in this one structure.
+//
+typedef struct {
+  UINT32     Index;
+  UINT64     Value;      // in: value to write; out: value read
+  BOOLEAN    IsWrite;
+  BOOLEAN    SandboxOk;  // out: the fault sandbox is active on the target core
+  BOOLEAN    Faulted;    // out: the access raised a CPU exception
+  UINTN      Vector;     // out: faulting vector when Faulted
+} ZMP_MSR_CORE_OP;
+
+//
+// Runs on the target core (inline on the BSP, or on an AP via StartupThisAP).
+// Installs the fault sandbox on this core first -- each core has its own IDT --
+// then performs the MSR access under FaultProtect so a #GP is contained here.
 //
 STATIC
-UINT32
-ReadMsrIndex (
-  IN CONST UINT8  *Frame
+VOID
+EFIAPI
+MsrCoreProc (
+  IN VOID  *Context
   )
 {
-  return (UINT32)(Frame[2] | ((UINT32)Frame[3] << 8) |
-                  ((UINT32)Frame[4] << 16) | ((UINT32)Frame[5] << 24));
+  ZMP_MSR_CORE_OP  *Op = (ZMP_MSR_CORE_OP *)Context;
+  ZMP_MSR_OP       Inner;
+  FAULT_INFO       Fault;
+
+  Op->SandboxOk = (BOOLEAN)(!EFI_ERROR (FaultInitCore ()));
+  if (!Op->SandboxOk) {
+    return; // do not touch MSRs without a net to catch a fault
+  }
+
+  Inner.Index = Op->Index;
+  Inner.Value = Op->Value;
+
+  if (Op->IsWrite) {
+    Op->Faulted = (BOOLEAN)(FaultProtect (WriteMsrProtected, &Inner, &Fault) == EFI_DEVICE_ERROR);
+  } else {
+    Op->Faulted = (BOOLEAN)(FaultProtect (ReadMsrProtected, &Inner, &Fault) == EFI_DEVICE_ERROR);
+  }
+
+  Op->Vector = Fault.Vector;
+  Op->Value  = Inner.Value;
 }
 
 //
-// READMSR: request [type][u32 index]; response [type][u64 value], LE.
+// Parse a u32 little-endian field at Frame[Offset..Offset+4).
+//
+STATIC
+UINT32
+ReadU32LE (
+  IN CONST UINT8  *Frame,
+  IN UINTN        Offset
+  )
+{
+  return (UINT32)(Frame[Offset] | ((UINT32)Frame[Offset + 1] << 8) |
+                  ((UINT32)Frame[Offset + 2] << 16) | ((UINT32)Frame[Offset + 3] << 24));
+}
+
+//
+// Run a parsed MSR op on `Core` and map the outcome to an ERROR response, or
+// return EFI_SUCCESS with Op->Value valid (for a read).
+//
+STATIC
+EFI_STATUS
+RunMsrOnCore (
+  IN     UINT32            Core,
+  IN OUT ZMP_MSR_CORE_OP   *Op,
+  OUT    UINT8             *OutFrame,
+  IN     UINTN             OutCapacity,
+  OUT    UINTN             *OutLen,
+  OUT    BOOLEAN           *Ok
+  )
+{
+  EFI_STATUS  Status;
+
+  *Ok = FALSE;
+
+  Status = MpRunOnCore (Core, MsrCoreProc, Op, ZMP_MSR_CORE_TIMEOUT_US);
+  if (EFI_ERROR (Status)) {
+    ConsolePrint (L"ZMP:   core %u unreachable (%r)\n", Core, Status);
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_CORE);
+  }
+
+  if (!Op->SandboxOk) {
+    ConsolePrint (L"ZMP:   fault sandbox unavailable on core %u\n", Core);
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_UNAVAILABLE);
+  }
+
+  if (Op->Faulted) {
+    ConsolePrint (L"ZMP:   faulted (%a)\n", FaultName (Op->Vector));
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_MSR_FAULT);
+  }
+
+  *Ok = TRUE;
+  return EFI_SUCCESS;
+}
+
+//
+// READMSR: request [type][u32 core][u32 index]; response [type][u64 value], LE.
 //
 STATIC
 EFI_STATUS
@@ -277,21 +372,25 @@ HandleReadMsr (
   OUT UINTN        *OutLen
   )
 {
-  ZMP_MSR_OP  Op;
-  FAULT_INFO  Fault;
+  ZMP_MSR_CORE_OP  Op;
+  UINT32           Core;
+  EFI_STATUS       Status;
+  BOOLEAN          Ok;
 
-  if (InLen < ZMP_MSG_TYPE_SIZE + sizeof (UINT32)) {
+  if (InLen < ZMP_MSG_TYPE_SIZE + 2 * sizeof (UINT32)) {
     ConsolePrint (L"ZMP: READMSR bad request\n");
     return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_REQUEST);
   }
 
-  Op.Index = ReadMsrIndex (InFrame);
-  Op.Value = 0;
-  ConsolePrint (L"ZMP: READMSR 0x%08x\n", Op.Index);
+  Core        = ReadU32LE (InFrame, ZMP_MSG_TYPE_SIZE);
+  ZeroMem (&Op, sizeof (Op));
+  Op.Index    = ReadU32LE (InFrame, ZMP_MSG_TYPE_SIZE + sizeof (UINT32));
+  Op.IsWrite  = FALSE;
+  ConsolePrint (L"ZMP: READMSR core %u 0x%08x\n", Core, Op.Index);
 
-  if (FaultProtect (ReadMsrProtected, &Op, &Fault) == EFI_DEVICE_ERROR) {
-    ConsolePrint (L"ZMP:   faulted (%a)\n", FaultName (Fault.Vector));
-    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_MSR_FAULT);
+  Status = RunMsrOnCore (Core, &Op, OutFrame, OutCapacity, OutLen, &Ok);
+  if (!Ok) {
+    return Status;
   }
 
   if (OutCapacity < ZMP_MSG_TYPE_SIZE + sizeof (UINT64)) {
@@ -306,7 +405,7 @@ HandleReadMsr (
 }
 
 //
-// WRITEMSR: request [type][u32 index][u64 value]; response [type] (empty data).
+// WRITEMSR: request [type][u32 core][u32 index][u64 value]; response [type].
 //
 STATIC
 EFI_STATUS
@@ -318,21 +417,26 @@ HandleWriteMsr (
   OUT UINTN        *OutLen
   )
 {
-  ZMP_MSR_OP  Op;
-  FAULT_INFO  Fault;
+  ZMP_MSR_CORE_OP  Op;
+  UINT32           Core;
+  EFI_STATUS       Status;
+  BOOLEAN          Ok;
 
-  if (InLen < ZMP_MSG_TYPE_SIZE + sizeof (UINT32) + sizeof (UINT64)) {
+  if (InLen < ZMP_MSG_TYPE_SIZE + 2 * sizeof (UINT32) + sizeof (UINT64)) {
     ConsolePrint (L"ZMP: WRITEMSR bad request\n");
     return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_REQUEST);
   }
 
-  Op.Index = ReadMsrIndex (InFrame);
-  CopyMem (&Op.Value, InFrame + ZMP_MSG_TYPE_SIZE + sizeof (UINT32), sizeof (UINT64));
-  ConsolePrint (L"ZMP: WRITEMSR 0x%08x = 0x%lx\n", Op.Index, Op.Value);
+  Core       = ReadU32LE (InFrame, ZMP_MSG_TYPE_SIZE);
+  ZeroMem (&Op, sizeof (Op));
+  Op.Index   = ReadU32LE (InFrame, ZMP_MSG_TYPE_SIZE + sizeof (UINT32));
+  CopyMem (&Op.Value, InFrame + ZMP_MSG_TYPE_SIZE + 2 * sizeof (UINT32), sizeof (UINT64));
+  Op.IsWrite = TRUE;
+  ConsolePrint (L"ZMP: WRITEMSR core %u 0x%08x = 0x%lx\n", Core, Op.Index, Op.Value);
 
-  if (FaultProtect (WriteMsrProtected, &Op, &Fault) == EFI_DEVICE_ERROR) {
-    ConsolePrint (L"ZMP:   faulted (%a)\n", FaultName (Fault.Vector));
-    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_MSR_FAULT);
+  Status = RunMsrOnCore (Core, &Op, OutFrame, OutCapacity, OutLen, &Ok);
+  if (!Ok) {
+    return Status;
   }
 
   if (OutCapacity < ZMP_MSG_TYPE_SIZE) {

@@ -51,4 +51,37 @@ MpGetTopology (
   OUT MP_TOPOLOGY  *Topo
   );
 
+/// A function run on a specific processor by MpRunOnCore(). Same shape as the
+/// UEFI EFI_AP_PROCEDURE, so callers need not pull in the PI headers.
+typedef VOID (EFIAPI *MP_CORE_PROC)(
+  IN VOID  *Context
+  );
+
+/**
+  Run Proc(Context) on a specific processor and wait for it to finish.
+
+  If ProcessorNumber is the current (bootstrap) processor, Proc runs inline on
+  the caller. Otherwise it runs on that AP via EFI_MP_SERVICES_PROTOCOL in
+  blocking mode, bounded by TimeoutMicroseconds so a wedged AP cannot hang the
+  control plane (0 means wait forever).
+
+  @param[in]  ProcessorNumber      Target processor (as indexed by MPINFO).
+  @param[in]  Proc                 Function to run on that processor.
+  @param[in]  Context              Opaque argument passed to Proc.
+  @param[in]  TimeoutMicroseconds  AP run timeout, or 0 for no timeout.
+
+  @retval EFI_SUCCESS            Proc ran to completion.
+  @retval EFI_NOT_FOUND          MP services unavailable, or no such processor.
+  @retval EFI_TIMEOUT            The AP did not finish within the timeout.
+  @retval EFI_INVALID_PARAMETER  Proc is NULL, or the processor is the BSP/disabled.
+  @retval other                  An MP services call failed.
+**/
+EFI_STATUS
+MpRunOnCore (
+  IN UINTN         ProcessorNumber,
+  IN MP_CORE_PROC  Proc,
+  IN VOID          *Context,
+  IN UINTN         TimeoutMicroseconds
+  );
+
 #endif // ZENOS_MP_H_

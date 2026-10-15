@@ -65,32 +65,35 @@ FaultHandler (
   CpuDeadLoop ();
 }
 
+//
+// Install EDK2's exception stubs on the CURRENT core's IDT, preserving the
+// external-interrupt gates (32+).
+//
+// We deliberately do NOT use EFI_CPU_ARCH_PROTOCOL.RegisterInterruptHandler: on
+// the target DUT's OEM firmware that dispatch calls our handler but then treats
+// the exception as fatal regardless (a returning or long-jumping handler never
+// recovers -- confirmed on hardware). InitializeCpuExceptionHandlers wires EDK2's
+// well-behaved stubs into the IDT, after which our handler is reached and a long
+// jump out of it unwinds cleanly.
+//
+// Caveat: InitializeCpuExceptionHandlers rewrites EVERY IDT entry, not just the
+// exception vectors (0-31). That would redirect the firmware's timer and device
+// interrupts (32+) into our exception stubs and stall timer-driven services
+// (DHCP/TCP). Since it patches the IDT in place, we snapshot the table first and
+// restore the external-interrupt gates (32+) afterwards. mIdtBackup is scratch
+// for this call only (each core captures and restores its own gates).
+//
+STATIC
 EFI_STATUS
-FaultInit (
+FaultInstallOnThisCore (
   VOID
   )
 {
   EFI_STATUS                Status;
-  UINTN                     Index;
   IA32_DESCRIPTOR           Idtr;
   IA32_IDT_GATE_DESCRIPTOR  *Idt;
   UINTN                     Count;
 
-  //
-  // Install our own exception stubs directly into the live IDT. We deliberately
-  // do NOT use EFI_CPU_ARCH_PROTOCOL.RegisterInterruptHandler: on the target
-  // DUT's OEM firmware that dispatch calls our handler but then treats the
-  // exception as fatal regardless (a returning or long-jumping handler never
-  // recovers -- confirmed on hardware). InitializeCpuExceptionHandlers wires
-  // EDK2's well-behaved stubs into the IDT, after which our handler is reached
-  // and a long jump out of it unwinds cleanly.
-  //
-  // Caveat: InitializeCpuExceptionHandlers rewrites EVERY IDT entry, not just
-  // the exception vectors (0-31). That would redirect the firmware's timer and
-  // device interrupts (32+) into our exception stubs and stall timer-driven
-  // services (DHCP/TCP). Since it patches the IDT in place, we snapshot the
-  // table first and restore the external-interrupt gates (32+) afterwards.
-  //
   AsmReadIdtr (&Idtr);
   Idt   = (IA32_IDT_GATE_DESCRIPTOR *)(UINTN)Idtr.Base;
   Count = (Idtr.Limit + 1) / sizeof (IA32_IDT_GATE_DESCRIPTOR);
@@ -113,6 +116,27 @@ FaultInit (
       );
   }
 
+  return EFI_SUCCESS;
+}
+
+EFI_STATUS
+FaultInit (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINTN       Index;
+
+  //
+  // Install the stubs on the BSP's IDT, then register our handler for each
+  // sandboxed vector. Registration is global (shared by every core's stubs), so
+  // it is done once here; APs only need FaultInitCore() to patch their own IDT.
+  //
+  Status = FaultInstallOnThisCore ();
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+
   for (Index = 0; Index < ARRAY_SIZE (mVectors); Index++) {
     Status = RegisterCpuInterruptHandler (mVectors[Index], FaultHandler);
     if (EFI_ERROR (Status)) {
@@ -121,6 +145,14 @@ FaultInit (
   }
 
   return EFI_SUCCESS;
+}
+
+EFI_STATUS
+FaultInitCore (
+  VOID
+  )
+{
+  return FaultInstallOnThisCore ();
 }
 
 EFI_STATUS

@@ -123,6 +123,25 @@ FaultSelfTest (
   );
 
 /**
+  Single-step self-test: arm RFLAGS.TF over a short instruction sled and confirm the
+  #DB handler can count each trap and RESUME the stepped code (handler return ->
+  iretq), stopping cleanly at a fixed step limit. This proves the resume path (the
+  foundation for single-step and breakpoints) works on this machine, as opposed to
+  the fault sandbox's LongJump-out path.
+
+  @param[out]  Steps      Number of single-step #DB traps counted (may be NULL).
+  @param[out]  Completed  TRUE if the stepped sled ran to completion (may be NULL).
+
+  @retval EFI_SUCCESS       Stepping ran and resumed to completion.
+  @retval EFI_DEVICE_ERROR  A real CPU exception interrupted the test (caught).
+**/
+EFI_STATUS
+FaultStepSelfTest (
+  OUT UINTN    *Steps      OPTIONAL,
+  OUT BOOLEAN  *Completed  OPTIONAL
+  );
+
+/**
   Short ASCII mnemonic for an exception vector, e.g. "#GP".
 **/
 CONST CHAR8 *

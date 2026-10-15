@@ -59,6 +59,8 @@ UefiMain (
   EFI_STATUS       Status;
   NET_IPV4_CONFIG  Ip;
   FAULT_INFO       Fault;
+  UINTN            Steps;
+  BOOLEAN          Completed;
 
   ConsoleInit ();
 
@@ -82,6 +84,13 @@ UefiMain (
     } else {
       ConsolePrint (L"FAIL\n");
       ConsolePrint (L"Running without fault sandbox! This may crash!\n");
+    }
+
+    ConsolePrint (L"Single-step self-test... ");
+    if ((FaultStepSelfTest (&Steps, &Completed) == EFI_SUCCESS) && Completed) {
+      ConsolePrint (L"OK (%u #DB traps, resumed)\n", (UINT32)Steps);
+    } else {
+      ConsolePrint (L"FAIL (no single-step resume; stepping/breakpoints unavailable)\n");
     }
   }
 

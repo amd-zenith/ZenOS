@@ -16,6 +16,36 @@ STATIC FAULT_INFO                mFault;
 STATIC BOOLEAN                   mArmed = FALSE;
 
 //
+// Single-step state (see FaultStepSelfTest). While mStepActive, a #DB is treated as
+// a single-step trap: counted and resumed (handler return -> iretq) rather than
+// unwound, until mStepCount reaches mStepLimit, at which point the saved RFLAGS.TF
+// is cleared so execution continues normally.
+//
+STATIC volatile BOOLEAN  mStepActive = FALSE;
+STATIC volatile UINTN    mStepCount  = 0;
+STATIC UINTN             mStepLimit  = 0;
+
+//
+// The trap flag bit in RFLAGS.
+//
+#define FAULT_RFLAGS_TF  BIT8
+
+//
+// How many single-step traps FaultStepSelfTest counts before stopping. Must stay
+// below the NOP sled length in FaultStep.nasm so stepping always stops inside it.
+//
+#define FAULT_STEP_LIMIT  8
+
+//
+// Vector 1 (#DB) single-step helper, defined in FaultStep.nasm.
+//
+VOID
+EFIAPI
+FaultStepTrigger (
+  VOID
+  );
+
+//
 // Only CPU exceptions live in IDT vectors 0-31. Everything at 32+ is an external
 // interrupt (timer, NIC, ...) owned by the firmware; we snapshot those gates and
 // put them back after InitializeCpuExceptionHandlers (which otherwise rewrites
@@ -29,7 +59,7 @@ STATIC IA32_IDT_GATE_DESCRIPTOR  mIdtBackup[256];
 // excluded: they run on special stacks and are not safe to unwind from.
 //
 STATIC CONST EFI_EXCEPTION_TYPE  mVectors[] = {
-  0, 4, 5, 6, 7, 10, 11, 12, 13, 14, 16, 17, 19
+  0, 1, 4, 5, 6, 7, 10, 11, 12, 13, 14, 16, 17, 19   // 1 = #DB (single-step)
 };
 
 STATIC
@@ -41,6 +71,22 @@ FaultHandler (
   )
 {
   EFI_SYSTEM_CONTEXT_X64  *Ctx = SystemContext.SystemContextX64;
+
+  //
+  // Single-step trap (#DB) in step mode: count it and resume. Leave the saved
+  // RFLAGS.TF set so the next instruction traps too; once the step limit is hit,
+  // clear TF so execution continues normally. Returning from the handler lets the
+  // EDK2 exception stub iretq back into the stepped code -- the resume path, which
+  // is distinct from the LongJump-out recovery used for real faults below.
+  //
+  if ((InterruptType == 1) && mStepActive) {   // 1 = #DB
+    mStepCount++;
+    if (mStepCount >= mStepLimit) {
+      Ctx->Rflags &= ~(UINT64)FAULT_RFLAGS_TF;
+    }
+
+    return;
+  }
 
   mFault.Captured  = 1;
   mFault.Vector    = (UINT64)InterruptType;
@@ -259,6 +305,55 @@ FaultSelfTest (
   )
 {
   return FaultProtect (FaultSelfTestTrigger, NULL, Info);
+}
+
+//
+// Flag set after the stepped sled returns, so the self-test can confirm execution
+// resumed all the way through rather than diverging or hanging.
+//
+STATIC volatile BOOLEAN  mStepCompleted = FALSE;
+
+STATIC
+VOID
+FaultStepProtected (
+  IN VOID  *Context
+  )
+{
+  (VOID)Context;
+
+  FaultStepTrigger ();   // arm TF, run the sled; #DB traps are counted and resumed
+  mStepCompleted = TRUE; // reached only if every step resumed correctly
+}
+
+EFI_STATUS
+FaultStepSelfTest (
+  OUT UINTN    *Steps      OPTIONAL,
+  OUT BOOLEAN  *Completed  OPTIONAL
+  )
+{
+  EFI_STATUS  Status;
+
+  mStepCount     = 0;
+  mStepLimit     = FAULT_STEP_LIMIT;
+  mStepCompleted = FALSE;
+
+  //
+  // Run under the sandbox so a real exception during the test is still caught. A #DB
+  // is handled by the step path (count + resume); any other fault unwinds as usual.
+  //
+  mStepActive = TRUE;
+  Status      = FaultProtect (FaultStepProtected, NULL, NULL);
+  mStepActive = FALSE;
+
+  if (Steps != NULL) {
+    *Steps = mStepCount;
+  }
+
+  if (Completed != NULL) {
+    *Completed = mStepCompleted;
+  }
+
+  return Status;
 }
 
 CONST CHAR8 *

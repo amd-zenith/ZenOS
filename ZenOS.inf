@@ -19,6 +19,7 @@
   Src/Console/Screen.h
   Src/Fault/Fault.c
   Src/Fault/Fault.h
+  Src/Fault/FaultStep.nasm
   Src/Zmp/Zmp.c
   Src/Zmp/Zmp.h
   Src/Mp/Mp.c

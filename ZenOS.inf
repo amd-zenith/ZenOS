@@ -25,6 +25,9 @@
   Src/Mp/Mp.h
   Src/Buffer/Buffer.c
   Src/Buffer/Buffer.h
+  Src/Exec/Exec.c
+  Src/Exec/Exec.h
+  Src/Exec/ExecTrampoline.nasm
   Src/Firmware/Firmware.c
   Src/Firmware/Firmware.h
   Src/Net/Net.c

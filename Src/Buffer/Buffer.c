@@ -154,6 +154,47 @@ BufferGet (
 }
 
 EFI_STATUS
+BufferPrepareOutput (
+  IN  UINTN   Index,
+  OUT UINT64  *Address,
+  OUT UINT32  *Capacity OPTIONAL
+  )
+{
+  BUFFER  *B;
+
+  if (Index >= BUFFER_COUNT) {
+    return EFI_NOT_FOUND;
+  }
+
+  B = &mBuffers[Index];
+
+  if (B->Data == NULL) {
+    B->Data = AllocatePages (EFI_SIZE_TO_PAGES (BUFFER_SIZE));
+    if (B->Data == NULL) {
+      return EFI_OUT_OF_RESOURCES;
+    }
+  }
+
+  //
+  // Start from a clean, fully readable buffer. The consumer (uploaded code) writes
+  // into this memory by address; marking it Ready with length = capacity lets the
+  // host BUFREAD the result, including any partial writes if the run faults.
+  //
+  ZeroMem (B->Data, BUFFER_SIZE);
+  B->Total    = BUFFER_SIZE;
+  B->Received = BUFFER_SIZE;
+  B->Crc      = 0;
+  B->State    = BufferReady;
+
+  *Address = (UINT64)(UINTN)B->Data;
+  if (Capacity != NULL) {
+    *Capacity = BUFFER_SIZE;
+  }
+
+  return EFI_SUCCESS;
+}
+
+EFI_STATUS
 BufferContents (
   IN  UINTN        Index,
   OUT CONST UINT8  **Data,

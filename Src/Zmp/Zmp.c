@@ -12,6 +12,7 @@
 #include "Fault/Fault.h"
 #include "Mp/Mp.h"
 #include "Buffer/Buffer.h"
+#include "Exec/Exec.h"
 
 #define ZMP_MSG_TYPE_SIZE  2       // u16 little-endian message type
 
@@ -31,6 +32,7 @@
 #define ZMP_MSG_READMSR    0x0008  // host -> device: read an MSR on a core
 #define ZMP_MSG_WRITEMSR   0x0009  // host -> device: write an MSR on a core
 #define ZMP_MSG_GETREGS    0x000A  // host -> device: report a core's last-fault registers
+#define ZMP_MSG_EXECUTECODE 0x000B // host -> device: run a code buffer on a core
 
 //
 // ERROR codes (the data of an ERROR message, u16 little-endian).
@@ -807,6 +809,158 @@ HandleGetRegs (
   return EFI_SUCCESS;
 }
 
+//
+// EXECUTECODE: run a code buffer on a chosen core inside the fault sandbox.
+// Request:  [type][u32 core][u16 code_buf][u16 out_buf][u32 timeout_us][u32 flags].
+// Response: [type][u8 faulted][u8 vector][u64 rdtsc][u64 rax] then, when faulted,
+// the captured register block (FAULT_INFO, 27 u64 LE). A caught CPU exception is a
+// normal response (faulted = 1 with the register block), not an ERROR. The code is
+// entered with a pointer to its exec-context in RAX and its return value (RAX) comes
+// back as `rax`; `rdtsc` is the elapsed TSC across the run (both 0 when faulted).
+// Bulk output is written by the code into out_buf and read back with BUFREAD.
+//
+#define ZMP_EXEC_REQ_SIZE          (ZMP_MSG_TYPE_SIZE + sizeof (UINT32) + 2 * sizeof (UINT16) + 2 * sizeof (UINT32))
+#define ZMP_EXEC_DEFAULT_TIMEOUT   1000000    // 1 s when the request says 0
+#define ZMP_EXEC_MAX_TIMEOUT       10000000   // 10 s cap so a run cannot wedge control for long
+
+STATIC
+EFI_STATUS
+HandleExecCode (
+  IN  CONST UINT8  *InFrame,
+  IN  UINTN        InLen,
+  OUT UINT8        *OutFrame,
+  IN  UINTN        OutCapacity,
+  OUT UINTN        *OutLen
+  )
+{
+  EXEC_CONTEXT  Ctx;
+  FAULT_INFO    Regs;
+  EFI_STATUS    Status;
+  UINT32        Core;
+  UINT16        CodeBuf;
+  UINT16        OutBuf;
+  UINT32        Timeout;
+  UINT32        Flags;
+  UINT32        CodeReceived;
+  UINT32        OutCap;
+  UINT64        CodeAddr;
+  UINT64        OutAddr;
+  BUFFER_STATE  CodeState;
+  BOOLEAN       SandboxOk;
+  BOOLEAN       Faulted;
+  UINTN         Pos;
+
+  if (InLen < ZMP_EXEC_REQ_SIZE) {
+    ConsolePrint (L"ZMP: EXECUTECODE bad parameters\n");
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_PARAM);
+  }
+
+  Core    = ReadU32LE (InFrame, ZMP_MSG_TYPE_SIZE);
+  CodeBuf = (UINT16)(InFrame[ZMP_MSG_TYPE_SIZE + 4] | ((UINT16)InFrame[ZMP_MSG_TYPE_SIZE + 5] << 8));
+  OutBuf  = (UINT16)(InFrame[ZMP_MSG_TYPE_SIZE + 6] | ((UINT16)InFrame[ZMP_MSG_TYPE_SIZE + 7] << 8));
+  Timeout = ReadU32LE (InFrame, ZMP_MSG_TYPE_SIZE + 8);
+  Flags   = ReadU32LE (InFrame, ZMP_MSG_TYPE_SIZE + 12);
+
+  ConsolePrint (L"ZMP: EXECUTECODE core %u code %u out %u\n", Core, (UINT32)CodeBuf, (UINT32)OutBuf);
+
+  //
+  // Flags are reserved in v1 (stepping/breakpoints come later); reject anything set
+  // so a host does not assume unimplemented behavior silently took effect.
+  //
+  if (Flags != 0) {
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_PARAM);
+  }
+
+  //
+  // The output buffer is zeroed on prepare, so it must not alias the code buffer.
+  //
+  if (CodeBuf == OutBuf) {
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_PARAM);
+  }
+
+  //
+  // Resolve the code buffer: it must exist and be fully uploaded.
+  //
+  Status = BufferQuery (CodeBuf, &CodeState, &CodeReceived, NULL, NULL, &CodeAddr);
+  if (EFI_ERROR (Status)) {
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_BUFFER);
+  }
+
+  if ((CodeState != BufferReady) || (CodeReceived == 0) || (CodeAddr == 0)) {
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BUFFER_NOT_READY);
+  }
+
+  //
+  // Prepare the output buffer (allocate/zero, mark fully readable for BUFREAD).
+  //
+  Status = BufferPrepareOutput (OutBuf, &OutAddr, &OutCap);
+  if (Status == EFI_NOT_FOUND) {
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_BUFFER);
+  }
+
+  if (EFI_ERROR (Status)) {
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_UNAVAILABLE);
+  }
+
+  if (Timeout == 0) {
+    Timeout = ZMP_EXEC_DEFAULT_TIMEOUT;
+  } else if (Timeout > ZMP_EXEC_MAX_TIMEOUT) {
+    Timeout = ZMP_EXEC_MAX_TIMEOUT;
+  }
+
+  ZeroMem (&Ctx, sizeof (Ctx));
+  Ctx.CodeAddr = CodeAddr;
+  Ctx.OutAddr  = OutAddr;
+  Ctx.OutLen   = OutCap;
+  Ctx.CoreId   = Core;
+
+  ZeroMem (&Regs, sizeof (Regs));
+  Status = ExecRunOnCore (Core, &Ctx, Timeout, &SandboxOk, &Faulted, &Regs);
+  if (EFI_ERROR (Status)) {
+    ConsolePrint (L"ZMP:   core %u unreachable (%r)\n", Core, Status);
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_BAD_CORE);
+  }
+
+  if (!SandboxOk) {
+    ConsolePrint (L"ZMP:   fault sandbox unavailable on core %u\n", Core);
+    return BuildError (OutFrame, OutCapacity, OutLen, ZMP_ERR_UNAVAILABLE);
+  }
+
+  if (Faulted) {
+    //
+    // Latch the registers so GETREGS(core) reports the same state.
+    //
+    if (Core < MP_MAX_CORES) {
+      CopyMem (&mCoreRegs[Core], &Regs, sizeof (FAULT_INFO));
+    }
+
+    ConsolePrint (L"ZMP:   code faulted (%a) at rip 0x%lx\n", FaultName (Regs.Vector), Regs.Rip);
+  } else {
+    ConsolePrint (L"ZMP:   code ok, ret 0x%lx, %lu ticks\n", Ctx.Ret, Ctx.Rdtsc);
+  }
+
+  if (OutCapacity < ZMP_MSG_TYPE_SIZE + 2 + 2 * sizeof (UINT64) + (Faulted ? sizeof (FAULT_INFO) : 0)) {
+    return EFI_BUFFER_TOO_SMALL;
+  }
+
+  Pos             = 0;
+  OutFrame[Pos++] = (UINT8)(ZMP_MSG_EXECUTECODE & 0xFF);
+  OutFrame[Pos++] = (UINT8)(ZMP_MSG_EXECUTECODE >> 8);
+  OutFrame[Pos++] = (UINT8)(Faulted ? 1 : 0);
+  OutFrame[Pos++] = (UINT8)(Faulted ? Regs.Vector : 0);
+  CopyMem (OutFrame + Pos, &Ctx.Rdtsc, sizeof (UINT64));
+  Pos += sizeof (UINT64);
+  CopyMem (OutFrame + Pos, &Ctx.Ret, sizeof (UINT64));
+  Pos += sizeof (UINT64);
+  if (Faulted) {
+    CopyMem (OutFrame + Pos, &Regs, sizeof (FAULT_INFO)); // packed, LE on x86
+    Pos += sizeof (FAULT_INFO);
+  }
+
+  *OutLen = Pos;
+  return EFI_SUCCESS;
+}
+
 EFI_STATUS
 ZmpDispatch (
   IN  CONST UINT8  *InFrame,
@@ -867,6 +1021,9 @@ ZmpDispatch (
 
     case ZMP_MSG_GETREGS:
       return HandleGetRegs (InFrame, InLen, OutFrame, OutCapacity, OutLen);
+
+    case ZMP_MSG_EXECUTECODE:
+      return HandleExecCode (InFrame, InLen, OutFrame, OutCapacity, OutLen);
 
     default:
       ConsolePrint (L"ZMP: unknown command 0x%04x\n", (UINT32)Type);

@@ -66,7 +66,7 @@ BufferQuery (
   Borrow a completed buffer's bytes. The pointer is valid until the next upload to
   that buffer.
 
-  @retval EFI_SUCCESS    *Data/*Len set to the buffer contents.
+  @retval EFI_SUCCESS    Data and Len set to the buffer contents.
   @retval EFI_NOT_FOUND  Index is out of range.
   @retval EFI_NOT_READY  The buffer is not complete.
 **/
@@ -78,11 +78,32 @@ BufferGet (
   );
 
 /**
+  Prepare a buffer to receive output written directly to its memory (e.g. by
+  uploaded code via its reported address). Allocates the backing page if needed,
+  zeroes it, and marks the whole buffer readable so BUFREAD can fetch it afterwards
+  (state Ready, length = capacity, Crc 0 since the contents are not host-supplied).
+
+  @param[in]   Index     Buffer index.
+  @param[out]  Address   The buffer's device/physical address (page-aligned).
+  @param[out]  Capacity  Usable size in bytes (BUFFER_SIZE). May be NULL.
+
+  @retval EFI_SUCCESS           The buffer is allocated, cleared, and readable.
+  @retval EFI_NOT_FOUND         Index is out of range.
+  @retval EFI_OUT_OF_RESOURCES  The buffer could not be allocated.
+**/
+EFI_STATUS
+BufferPrepareOutput (
+  IN  UINTN   Index,
+  OUT UINT64  *Address,
+  OUT UINT32  *Capacity OPTIONAL
+  );
+
+/**
   Borrow a buffer's stored bytes regardless of completion (for reading back, incl.
   a partially filled buffer). *Data is the buffer base (NULL if never allocated) and
   *Received is how many bytes are stored. The pointer is valid until the next upload.
 
-  @retval EFI_SUCCESS    *Data/*Received set.
+  @retval EFI_SUCCESS    Data and Received set.
   @retval EFI_NOT_FOUND  Index is out of range.
 **/
 EFI_STATUS

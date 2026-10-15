@@ -282,3 +282,56 @@ unsigned 64-bit little-endian fields, in this fixed order):
 
 The register block is the device's `FAULT_INFO` structure serialized verbatim;
 its field order is kept in sync between `Src/Fault/Fault.h` and the host client.
+
+### 3.12 EXECUTECODE (`type` = 0x000B)
+
+Run a buffer of machine code on a chosen core (`core` is a processor number from
+MPINFO), inside the per-core fault sandbox. The code in `code_buf` (a fully
+uploaded buffer) is called through an assembly trampoline that saves every
+register, so the code may clobber anything and a CPU exception is caught instead of
+hanging the device. A caught fault is a normal response (`faulted` = 1 with the
+register block), not an ERROR.
+
+On entry the code receives a pointer to its exec-context in `RAX`. The exec-context
+is a flat array of unsigned 64-bit fields: `code_addr`, `in_addr`, `in_len`,
+`out_addr`, `out_len`, `scratch_addr`, `scratch_len`, `core_id`, `ret`, `rdtsc`
+(offsets 0, 8, 16, ...). In v1 only `code_addr`, `out_addr`/`out_len` (the output
+buffer) and `core_id` are populated. The code returns a value in `RAX` (reported as
+`rax`) and may write bulk output into the output buffer; `rdtsc` is the elapsed
+timestamp-counter delta across the call. On a fault, `rax` and `rdtsc` are 0 and the
+register block carries the state (also latched for GETREGS).
+
+`out_buf` is cleared before the run and marked fully readable, so the output is read
+back afterwards with BUFREAD, including any partial writes if the run faulted. It
+must be a different buffer from `code_buf`.
+
+`timeout_us` bounds a run on an AP (0 selects the device default); the device caps
+it so a run cannot hold the control plane indefinitely. `flags` is reserved and
+must be 0.
+
+Errors: 0x0007 bad `code_buf`/`out_buf` index, 0x0008 `code_buf` not fully uploaded,
+0x0003 bad parameter (e.g. `code_buf` == `out_buf`, or `flags` != 0), 0x0006
+invalid/unreachable core, 0x0005 the fault sandbox is unavailable on the core.
+
+Request `data`:
+
+| Offset | Size | Field        | Description                                     |
+| -----: | ---- | ------------ | ----------------------------------------------- |
+|      0 | 4    | `core`       | Target processor number, little-endian.         |
+|      4 | 2    | `code_buf`   | Buffer holding the code, little-endian.          |
+|      6 | 2    | `out_buf`    | Output buffer (cleared first), little-endian.     |
+|      8 | 4    | `timeout_us` | Run timeout in microseconds (0 = default).       |
+|     12 | 4    | `flags`      | Reserved, must be 0.                             |
+
+Response `data` (the register block is present only when `faulted` is 1):
+
+| Offset | Size | Field     | Description                                          |
+| -----: | ---- | --------- | ---------------------------------------------------- |
+|      0 | 1    | `faulted` | 1 if the code raised a CPU exception, else 0.        |
+|      1 | 1    | `vector`  | Fault vector when `faulted` (e.g. 6 = #UD), else 0.  |
+|      2 | 8    | `rdtsc`   | Elapsed TSC ticks across the run (0 on fault).       |
+|     10 | 8    | `rax`     | The code's return value in RAX (0 on fault).         |
+|     18 | 216  | `regs`    | Captured `FAULT_INFO` register block, only if faulted. |
+
+The `regs` block has the same 27-field layout as the GETREGS response after its
+leading `core` field (see 3.11).

@@ -1,0 +1,84 @@
+/**
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-FileCopyrightText: 2026 Antonio Vázquez Blanco
+ */
+
+#ifndef ZENOS_EXEC_H_
+#define ZENOS_EXEC_H_
+
+#include <Uefi.h>
+
+#include "Fault/Fault.h"
+
+//
+// Public facade for the Exec group: run host-uploaded machine code on a chosen
+// core, under the fault sandbox. The code is reached through an assembly
+// trampoline (ExecTrampoline.nasm) that saves every register, hands the code a
+// pointer to its EXEC_CONTEXT, calls it, and captures the return value and the
+// elapsed timestamp counter. A CPU exception inside the code is caught by the
+// per-core sandbox and reported with the full register state instead of hanging.
+//
+
+//
+// Context handed to the uploaded code. On entry the code receives a pointer to
+// this structure in RAX (the uploaded-code convention). It is deliberately a flat
+// array of UINT64 so its layout is stable and matches the fixed offsets hard-coded
+// in ExecTrampoline.nasm; Exec.c static-asserts the offsets the trampoline uses.
+// Extend it only by appending fields (never reordering) to stay compatible.
+//
+typedef struct {
+  UINT64    CodeAddr;      // in:  address of the code to call
+  UINT64    InAddr;        // in:  input buffer address (0 if none)
+  UINT64    InLen;         // in:  input buffer length
+  UINT64    OutAddr;       // in:  output buffer address (0 if none)
+  UINT64    OutLen;        // in:  output buffer capacity
+  UINT64    ScratchAddr;   // in:  scratch buffer address (0 if none)
+  UINT64    ScratchLen;    // in:  scratch buffer length
+  UINT64    CoreId;        // in:  processor number the code runs on
+  UINT64    Ret;           // out: the code's return value (RAX after it returns)
+  UINT64    Rdtsc;         // out: elapsed TSC ticks across the call
+} EXEC_CONTEXT;
+
+/**
+  Assembly trampoline: call the code at Ctx->CodeAddr with a pointer to Ctx in RAX,
+  saving/restoring every register the untrusted code might clobber. Fills Ctx->Ret
+  (return value) and Ctx->Rdtsc (elapsed TSC). Defined in ExecTrampoline.nasm.
+
+  Not called directly by the control plane; use ExecRunOnCore, which wraps it in
+  the per-core fault sandbox.
+**/
+VOID
+EFIAPI
+ZenExecRun (
+  IN OUT EXEC_CONTEXT  *Ctx
+  );
+
+/**
+  Run Ctx->CodeAddr on processor Core, inside the fault sandbox.
+
+  The code runs via MpRunOnCore (inline on the BSP, or on an AP via StartupThisAP,
+  blocking with TimeoutUs so a wedged AP cannot hang the control plane). The sandbox
+  is installed on the target core first, and the code is called under FaultProtect,
+  so a CPU exception is caught and its registers captured.
+
+  @param[in]      Core       Target processor number (from MPINFO).
+  @param[in,out]  Ctx        Exec context; Ret/Rdtsc are filled on a clean return.
+  @param[in]      TimeoutUs  Per-run timeout on an AP, microseconds.
+  @param[out]     SandboxOk  TRUE if the fault sandbox came up on the target core.
+  @param[out]     Faulted    TRUE if the code raised a CPU exception (caught).
+  @param[out]     Regs       Captured register state when Faulted (may be NULL).
+
+  @retval EFI_SUCCESS  The run completed on the core (see Faulted/SandboxOk).
+  @retval other        The core was invalid or unreachable (from MpRunOnCore).
+**/
+EFI_STATUS
+ExecRunOnCore (
+  IN     UINT32        Core,
+  IN OUT EXEC_CONTEXT  *Ctx,
+  IN     UINTN         TimeoutUs,
+  OUT    BOOLEAN       *SandboxOk,
+  OUT    BOOLEAN       *Faulted,
+  OUT    FAULT_INFO    *Regs
+  );
+
+#endif // ZENOS_EXEC_H_

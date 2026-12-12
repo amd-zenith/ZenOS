@@ -1,0 +1,5 @@
+# make_image.py
+pyfatfs==1.1.0
+fs==2.4.16
+# pyfatfs/fs still import pkg_resources, dropped from modern setuptools
+setuptools<81

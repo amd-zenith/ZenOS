@@ -1,0 +1,69 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: 2026 Antonio Vázquez Blanco
+
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = ZenOS
+  FILE_GUID      = 5A3E9C74-2B18-4F6D-9E07-1C84A6B2D530
+  MODULE_TYPE    = UEFI_APPLICATION
+  VERSION_STRING = 0.0.1
+  ENTRY_POINT    = UefiMain
+
+[Sources]
+  Src/ZenOS.c
+  Src/Console/Console.c
+  Src/Console/Console.h
+  Src/Console/Banner.c
+  Src/Console/Banner.h
+  Src/Console/Screen.c
+  Src/Console/Screen.h
+  Src/Fault/Fault.c
+  Src/Fault/Fault.h
+  Src/Fault/FaultStep.nasm
+  Src/Zmp/Zmp.c
+  Src/Zmp/Zmp.h
+  Src/Mp/Mp.c
+  Src/Mp/Mp.h
+  Src/Buffer/Buffer.c
+  Src/Buffer/Buffer.h
+  Src/Exec/Exec.c
+  Src/Exec/Exec.h
+  Src/Exec/ExecTrampoline.nasm
+  Src/Exec/ExecRoutine.c
+  Src/Exec/ExecRoutineGate.nasm
+  Src/Exec/ExecIbs.c
+  Src/Exec/ExecStep.c
+  Src/Firmware/Firmware.c
+  Src/Firmware/Firmware.h
+  Src/Net/Net.c
+  Src/Net/Net.h
+  Src/Net/Dhcp.c
+  Src/Server/Server.c
+  Src/Server/Server.h
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  UefiCpuPkg/UefiCpuPkg.dec
+
+[LibraryClasses]
+  UefiApplicationEntryPoint
+  UefiBootServicesTableLib
+  UefiRuntimeServicesTableLib
+  UefiLib
+  PrintLib
+  BaseLib
+  BaseMemoryLib
+  MemoryAllocationLib
+  CpuExceptionHandlerLib
+  IoLib
+  LocalApicLib
+
+[Protocols]
+  gEfiIp4Config2ProtocolGuid
+  gEfiTcp4ProtocolGuid
+  gEfiTcp4ServiceBindingProtocolGuid
+  gEfiMpServiceProtocolGuid
+
+[Guids]
+  gEfiGlobalVariableGuid

@@ -1,0 +1,7 @@
+{
+  "recommendations": [
+    "EditorConfig.EditorConfig", // Makes VS Code honor .editorconfig
+    "ms-vscode.cpptools", // C/C++ language support
+    "jkillian.custom-local-formatters" // Uncrustify as the C formatter
+  ]
+}

@@ -1,0 +1,15 @@
+# EDK2 / stuart build output
+*.efi
+*.img
+/Build/
+/esp/
+/Conf/
+/Reports/
+*.log
+
+# Generated at build time
+/Src/GitVersion.h
+
+# Python
+__pycache__/
+venv/
